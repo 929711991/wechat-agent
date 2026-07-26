@@ -1,0 +1,7 @@
+# Install wxauto from GitHub (no PyPI release for v4)
+git+https://github.com/cluic/wxauto.git
+ollama==0.4.7
+pydantic==2.10.4
+PyYAML==6.0.2
+pytest==8.3.4
+httpx==0.28.1

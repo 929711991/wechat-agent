@@ -1,0 +1,28 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+
+# Data (contains runtime files)
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/instance.lock
+data/pause.flag
+
+# Logs
+logs/*.log
+
+# Backups (contain sensitive data)
+backups/*.zip
+backups/*.tar.gz
+
+# OS
+Thumbs.db
+Desktop.ini
+
+# Local assistant/editor state
+.claude/

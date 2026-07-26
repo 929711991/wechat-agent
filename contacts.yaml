@@ -1,0 +1,24 @@
+# Contact whitelist configuration
+# Each key is the contact name (as shown in WeChat chat list).
+# Mode: disabled | draft | auto | mention
+#   disabled  — do not process at all
+#   draft     — generate draft only, never auto-send
+#   auto      — auto-send low-risk replies (default safe = draft)
+#   mention   — group chats: only respond when @-mentioned or trigger word used
+#
+# knowledge: optional path relative to knowledge/ directory for per-contact context
+# trigger_words: for mention mode, keywords that also trigger processing
+
+contacts:
+  # 张三:
+  #   mode: "draft"
+  #   knowledge: "zhangsan.md"
+  #   trigger_words: ["帮忙", "请问"]
+
+  # 李四:
+  #   mode: "auto"
+  #   knowledge: "lisi.md"
+
+  # 公司群:
+  #   mode: "mention"
+  #   trigger_words: ["@wechat-agent", "帮忙"]
