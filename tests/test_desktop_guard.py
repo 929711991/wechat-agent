@@ -1,0 +1,27 @@
+from unittest.mock import patch
+
+from agent.desktop_guard import DesktopState, can_automate
+
+
+def test_active_user_blocks_automation():
+    state = DesktopState(1, 100, 2.0, "notepad.exe")
+    with patch("agent.desktop_guard.capture_desktop_state", return_value=state):
+        assert can_automate(15.0) is False
+
+
+def test_wechat_foreground_blocks_automation_even_when_idle():
+    state = DesktopState(1, 100, 60.0, "weixin.exe")
+    with patch("agent.desktop_guard.capture_desktop_state", return_value=state):
+        assert can_automate(15.0) is False
+
+
+def test_idle_background_desktop_allows_automation():
+    state = DesktopState(1, 100, 60.0, "notepad.exe")
+    with patch("agent.desktop_guard.capture_desktop_state", return_value=state):
+        assert can_automate(15.0) is True
+
+
+def test_unknown_foreground_window_blocks_automation():
+    state = DesktopState(0, 100, 60.0, "")
+    with patch("agent.desktop_guard.capture_desktop_state", return_value=state):
+        assert can_automate(15.0) is False

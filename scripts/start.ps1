@@ -3,7 +3,7 @@ param()
 
 $ErrorActionPreference = "Stop"
 
-$ProjectDir = "D:\wechat-agent"
+$ProjectDir = "D:\workspace_agent\wechat-agent"
 Set-Location $ProjectDir
 
 $PythonExe = Join-Path $ProjectDir ".venv\Scripts\python.exe"

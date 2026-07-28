@@ -21,8 +21,9 @@ import signal
 import sys
 import threading
 import time
-from datetime import timedelta
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from agent.config import get_config, resolve_data_dir, reset_config
 from agent.context import get_knowledge_dir
@@ -42,6 +43,11 @@ logger = get_logger("main")
 
 def main() -> int:
     """Main entry point. Returns exit code."""
+    # Windows may default redirected streams to GBK; chat names can contain emoji.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
     # ── 1. Load config ──────────────────────────────────────────────
     try:
         config = get_config()
@@ -51,9 +57,7 @@ def main() -> int:
 
     # ── 2. Setup logging ────────────────────────────────────────────
     setup_logging(
-        log_file=config.storage.db_path.replace("wechat_agent.db", "app.log")
-        if "wechat_agent.db" in config.storage.db_path
-        else "logs/app.log",
+        log_file=config.logging.log_file,
         log_level=config.logging.log_level,
         log_max_bytes=config.logging.log_max_bytes,
         log_backup_count=config.logging.log_backup_count,
@@ -118,24 +122,8 @@ def main() -> int:
         logger.info("Available chats: %s", ", ".join(chat_list[:10]))
 
         # Use first available chat for baseline, or a known one
-        baseline_chat = None
-        listen_chats = config.wechat.listen_chats
-        if listen_chats:
-            for chat in listen_chats:
-                if chat in chat_list:
-                    baseline_chat = chat
-                    break
-
-        if baseline_chat:
-            tail = adapter.get_baseline_messages(baseline_chat, count=5)
-            if tail:
-                last = tail[-1]
-                last_time_str = last.get("time", "")
-                try:
-                    last_time = datetime.fromisoformat(last_time_str)
-                    boot_mgr.save_baseline(last.get("content", "")[:64], last_time)
-                except (ValueError, TypeError):
-                    logger.warning("Could not parse baseline message time")
+        # The listener records the current message IDs for every whitelist chat.
+        # wxauto4 4.x messages do not expose a reliable timestamp.
     except Exception as exc:
         logger.warning("Baseline establishment failed: %s", exc)
 
@@ -205,15 +193,14 @@ def main() -> int:
             # Periodic recovery check
             if int(time.time()) % config.recovery.check_interval_seconds == 0:
                 try:
-                    if adapter.reconnect_needed():
+                    if listener.reconnect_needed():
                         logger.info("Attempting WeChat reconnection...")
+                        listener.stop()
                         adapter.cleanup()
                         time.sleep(2.0)
                         adapter.initialize()
-                        adapter.reset_reconnect()
-                        boot_mgr = BootManager(db_path)
-                        boot_mgr.start()
                         listener.reset_reconnect()
+                        listener.start()
                 except Exception as exc:
                     logger.warning("Recovery check failed: %s", exc)
 

@@ -19,10 +19,12 @@ from typing import Any, Generator, Iterator
 from agent.models import (
     Action,
     ConversationState,
+    Direction,
     Message,
     MessageType,
     ModelOutput,
     ReplyTask,
+    RiskLevel,
     TaskStatus,
 )
 
@@ -36,6 +38,7 @@ def get_conn(db_path: str | Path) -> sqlite3.Connection:
             str(db_path),
             check_same_thread=False,
             timeout=30.0,
+            isolation_level=None,
         )
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
@@ -263,9 +266,12 @@ def update_task_status(
     params: list[Any] = [status.value, datetime.utcnow().isoformat()]
 
     field_map = {
+        "action": "action",
         "risk_level": "risk_level",
         "confidence": "confidence",
+        "intent": "intent",
         "reply_text": "reply_text",
+        "reason_code": "reason_code",
         "error_message": "error_message",
         "retry_count": "retry_count",
         "sent_at": "sent_at",
@@ -287,16 +293,26 @@ def update_task_status(
 
 
 def get_pending_tasks(conn: sqlite3.Connection, limit: int = 50) -> list[ReplyTask]:
-    """Get tasks that need processing."""
+    """Get new tasks that need model analysis."""
+    rows = conn.execute(
+        """SELECT * FROM reply_task WHERE status = ?
+           ORDER BY created_at ASC LIMIT ?""",
+        (TaskStatus.PENDING.value, limit),
+    ).fetchall()
+    return [_row_to_task(r) for r in rows]
+
+
+def get_recoverable_tasks(conn: sqlite3.Connection, limit: int = 200) -> list[ReplyTask]:
+    """Get interrupted tasks that require startup recovery."""
     rows = conn.execute(
         """SELECT * FROM reply_task
            WHERE status IN (?, ?, ?, ?)
            ORDER BY created_at ASC LIMIT ?""",
         (
-            TaskStatus.PENDING.value,
             TaskStatus.ANALYZING.value,
-            TaskStatus.DRAFT.value,
             TaskStatus.WAITING_SEND.value,
+            TaskStatus.SENDING.value,
+            TaskStatus.VERIFYING.value,
             limit,
         ),
     ).fetchall()

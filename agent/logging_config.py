@@ -80,6 +80,7 @@ def setup_logging(
     """Configure and return the root application logger."""
     logger = logging.getLogger("wechat_agent")
     logger.setLevel(getattr(logging, log_level.upper(), logging.INFO))
+    logger.propagate = False
 
     # Avoid duplicate handlers
     if logger.handlers:

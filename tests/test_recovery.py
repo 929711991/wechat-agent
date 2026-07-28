@@ -11,7 +11,11 @@ import pytest
 
 from agent.database import (
     close_conn,
+    create_reply_task,
     get_conn,
+    get_pending_tasks,
+    get_recoverable_tasks,
+    get_task_by_id,
     init_db,
     save_boot,
     update_task_status,
@@ -24,8 +28,10 @@ from agent.models import (
     Message,
     MessageType,
     ReplyTask,
+    RiskLevel,
     TaskStatus,
 )
+from agent.processor import MessageProcessor
 from agent.recovery import (
     BootManager,
     GracefulShutdown,
@@ -87,6 +93,83 @@ class TestBootManager:
         mgr.start()
         mgr.save_baseline("msg_key_123", datetime(2024, 1, 1, 12, 0, 0))
         assert mgr.baseline_message_key == "msg_key_123"
+
+
+def test_task_audit_fields_are_updated(tmp_db):
+    conn = get_conn(tmp_db)
+    task_id = create_reply_task(conn, ReplyTask(
+        message_keys=["key1"],
+        chat_name="chat1",
+        contact_mode="draft",
+        merged_content="hello",
+        action=Action.IGNORE,
+    ))
+
+    update_task_status(
+        conn,
+        task_id,
+        TaskStatus.DRAFT,
+        action=Action.REPLY.value,
+        intent="greeting",
+        reason_code="safe_reply",
+        risk_level=RiskLevel.LOW.value,
+    )
+
+    task = get_task_by_id(conn, task_id)
+    assert task is not None
+    assert task.action == Action.REPLY
+    assert task.intent == "greeting"
+    assert task.reason_code == "safe_reply"
+
+
+def test_analysis_and_recovery_queues_are_separate(tmp_db):
+    conn = get_conn(tmp_db)
+    pending_id = create_reply_task(conn, ReplyTask(
+        message_keys=["pending"],
+        chat_name="chat1",
+        contact_mode="draft",
+        merged_content="hello",
+        action=Action.IGNORE,
+        status=TaskStatus.PENDING,
+    ))
+    waiting_id = create_reply_task(conn, ReplyTask(
+        message_keys=["waiting"],
+        chat_name="chat2",
+        contact_mode="auto",
+        merged_content="hello",
+        action=Action.REPLY,
+        status=TaskStatus.WAITING_SEND,
+    ))
+
+    assert [task.id for task in get_pending_tasks(conn)] == [pending_id]
+    assert [task.id for task in get_recoverable_tasks(conn)] == [waiting_id]
+
+
+def test_manual_reply_cancels_unsent_task(tmp_db):
+    conn = get_conn(tmp_db)
+    task_id = create_reply_task(conn, ReplyTask(
+        message_keys=["incoming"],
+        chat_name="廖上发",
+        contact_mode="auto",
+        merged_content="hello",
+        action=Action.REPLY,
+        status=TaskStatus.WAITING_SEND,
+    ))
+    processor = MessageProcessor(tmp_db)
+    processor._process_single(Message(
+        message_key="manual",
+        boot_id="boot",
+        chat_name="廖上发",
+        sender_name="self",
+        message_type=MessageType.TEXT,
+        content="我来回复",
+        direction=Direction.SENT,
+    ))
+
+    task = get_task_by_id(conn, task_id)
+    assert task is not None
+    assert task.status == TaskStatus.CANCELLED_BY_USER
+    assert task.reason_code == "human_reply"
 
 
 class TestStartupRecovery:

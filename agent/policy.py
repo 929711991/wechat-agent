@@ -180,10 +180,11 @@ def check_injection(content: str) -> bool:
 def record_human_reply(conn: Any, chat_name: str) -> None:
     """Record that a human sent a reply, triggering takeover mode."""
     now = datetime.utcnow()
+    takeover_seconds = get_config().reply.human_takeover_seconds
     state = get_conversation(conn, chat_name) or _create_conversation(chat_name)
     state.last_human_reply_at = now
-    state.human_takeover_until = now + timedelta(seconds=30)  # 30s takeover
-    state.cooldown_until = now + timedelta(seconds=15)  # 15s cooldown
+    state.human_takeover_until = now + timedelta(seconds=takeover_seconds)
+    state.cooldown_until = now + timedelta(seconds=takeover_seconds)
     upsert_conversation(conn, state)
     logger.info("Human reply recorded for %s, takeover until %s", chat_name, state.human_takeover_until)
 

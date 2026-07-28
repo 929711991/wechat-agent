@@ -5,7 +5,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$ProjectDir = "D:\wechat-agent"
+$ProjectDir = "D:\workspace_agent\wechat-agent"
 $BackupsDir = Join-Path $ProjectDir "backups"
 $Timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
 $BackupName = "wechat-agent-backup-$Timestamp"

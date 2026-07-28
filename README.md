@@ -63,7 +63,8 @@ contacts:
     trigger_words: ["@wechat-agent", "帮忙"]
 ```
 
-- **draft**: Generate reply drafts only, never auto-send (safest default)
+- **draft**: Put the AI reply in the target WeChat input box and wait for the
+  user to review/edit and click Send
 - **auto**: Auto-send low-risk replies (use with caution)
 - **mention**: Only respond in group chats when triggered
 - **disabled**: Do not process
@@ -111,7 +112,8 @@ The agent will:
 
 1. **Default draft mode**: Never auto-send on first start
 2. **Sensitive content blocked**: Money, legal, medical, personal info → MANUAL only
-3. **Human takeover**: Manual reply = 30s no auto-reply cooldown
+3. **Human takeover**: A manual reply cancels tasks already waiting at that
+   moment; new messages resume automatic handling after 3 idle seconds
 4. **Session verification**: Double-checks WeChat chat before sending
 5. **Anti-duplicate send**: Verifies sent message in chat tail
 6. **Rate limiting**: 5s per contact, 6/min global, 1/min per group
@@ -122,8 +124,15 @@ The agent will:
 
 | Mode | Behavior |
 |------|----------|
-| `draft` | Generate drafts only. Never auto-send. (Default) |
+| `draft` | Fill the target WeChat input box; the user reviews and clicks Send |
 | `auto` | Auto-send low-risk, high-confidence replies to whitelisted contacts |
+
+All UI-changing work waits until the desktop has been idle for 3 seconds.
+When WeChat is in the foreground, or the foreground window cannot be identified,
+the agent does not switch chats, fill drafts, or send. Existing human text in an
+input box is never overwritten. Auto-send also uses the requested 3-second
+idle threshold; mouse or keyboard input delays UI work until the next idle
+window instead of permanently cancelling a future reply.
 
 Switch via `config.yaml` → `application.mode`:
 

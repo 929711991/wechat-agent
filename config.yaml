@@ -1,10 +1,12 @@
 application:
   name: "wechat-agent"
   version: "1.0.0"
-  mode: "draft"  # draft | auto — default draft for safety
+  mode: "auto"
 
 wechat:
   listen_chats: []  # e.g. ["张三", "文件传输助手"] — empty = listen to all whitelisted contacts
+  user_idle_seconds: 3  # never drive WeChat while the user is active or WeChat is foreground
+  auto_send_idle_seconds: 3  # requested fast auto-send; user input still aborts UI work
 
 ollama:
   host: "http://127.0.0.1:11434"
@@ -29,6 +31,7 @@ reply:
   global_max_per_minute: 6     # max auto-replies globally per minute
   group_max_per_minute: 1      # max auto-replies to any group per minute
   confidence_threshold: 0.85   # minimum confidence for auto-send
+  human_takeover_seconds: 3  # manual control resumes auto mode after 3 idle seconds
 
 storage:
   db_path: "data/wechat_agent.db"

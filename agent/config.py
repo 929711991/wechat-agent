@@ -29,6 +29,8 @@ class WechatConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     listen_chats: list[str] = Field(default_factory=list)
+    user_idle_seconds: float = Field(ge=1.0, le=300.0, default=3.0)
+    auto_send_idle_seconds: float = Field(ge=1.0, le=300.0, default=3.0)
 
 
 class MergeConfig(BaseModel):
@@ -47,6 +49,7 @@ class ReplyConfig(BaseModel):
     global_max_per_minute: int = Field(ge=1, le=100, default=6)
     group_max_per_minute: int = Field(ge=1, le=20, default=1)
     confidence_threshold: float = Field(ge=0.0, le=1.0, default=0.85)
+    human_takeover_seconds: int = Field(ge=1, le=3600, default=3)
 
 
 class StorageConfig(BaseModel):

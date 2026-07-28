@@ -3,7 +3,7 @@ param()
 
 $ErrorActionPreference = "Stop"
 
-$ProjectDir = "D:\wechat-agent"
+$ProjectDir = "D:\workspace_agent\wechat-agent"
 $PauseFlag = Join-Path $ProjectDir "data\pause.flag"
 
 if (-not (Test-Path $PauseFlag)) {

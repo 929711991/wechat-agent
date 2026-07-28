@@ -17,30 +17,35 @@ from __future__ import annotations
 
 import logging
 import os
-import random
 import threading
 import time
+from collections import deque
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from agent.config import get_config
 from agent.database import (
     get_conn,
+    get_conversation,
     get_task_by_id,
     get_recent_messages,
     init_db,
     update_task_status,
     upsert_conversation,
 )
-from agent.models import TaskStatus
+from agent.models import ReplyTask, TaskStatus
 from agent.policy import (
     ContactMode,
     get_contact_config,
     is_in_cooldown,
     is_in_human_takeover,
+    record_auto_reply,
 )
 from agent.wechat_adapter import (
     WeChatAdapter,
+    WeChatBusyError,
+    WeChatDraftConflictError,
     WeChatError,
     WeChatNotAvailableError,
     WeChatSendError,
@@ -153,6 +158,21 @@ class MessageSender:
                 time.sleep(0.5)
                 continue
 
+            conn = get_conn(self.db_path)
+            rows = conn.execute(
+                """SELECT id FROM reply_task
+                   WHERE status IN (?, ?)
+                     AND reason_code NOT LIKE 'draft_staged:%'
+                   ORDER BY created_at ASC LIMIT 50""",
+                (TaskStatus.WAITING_SEND.value, TaskStatus.DRAFT.value),
+            ).fetchall()
+            queued = set(self._queue)
+            for row in rows:
+                task_id = int(row["id"])
+                if task_id not in queued:
+                    self._queue.append(task_id)
+                    queued.add(task_id)
+
             while self._queue:
                 task_id = self._queue.popleft()
                 try:
@@ -193,6 +213,21 @@ class MessageSender:
 
         # 4. Check contact mode
         contact = get_contact_config(task.chat_name)
+        if task.status == TaskStatus.DRAFT:
+            if contact is None or contact.mode not in (
+                ContactMode.DRAFT,
+                ContactMode.MENTION,
+            ):
+                update_task_status(
+                    conn,
+                    task_id,
+                    TaskStatus.MANUAL,
+                    reason_code="draft_mode_changed",
+                )
+                return
+            self._stage_draft(conn, task)
+            return
+
         if contact is None or contact.mode != ContactMode.AUTO:
             logger.info("Task %d: contact %s not in auto mode, marking MANUAL", task_id, task.chat_name)
             update_task_status(conn, task_id, TaskStatus.MANUAL, reason_code="mode_changed")
@@ -200,8 +235,7 @@ class MessageSender:
 
         # 5. Check human takeover
         if is_in_human_takeover(conn, task.chat_name):
-            logger.info("Task %d: human takeover active, marking CANCELLED", task_id)
-            update_task_status(conn, task_id, TaskStatus.CANCELLED_BY_USER, reason_code="human_takeover")
+            logger.debug("Task %d: human takeover active, delaying", task_id)
             return
 
         # 6. Check task validity (5 min window)
@@ -229,50 +263,59 @@ class MessageSender:
             self._queue_event.set()
             return
 
-        # 9. Random delay
-        delay = random.uniform(1.0, 3.0)
-        logger.debug("Task %d: random delay %.1fs", task_id, delay)
-        time.sleep(delay)
+        # 9. Wait until the desktop has been idle for the configured duration.
+        auto_send_idle = self.config.wechat.auto_send_idle_seconds
+        if not self.adapter.can_automate(auto_send_idle):
+            logger.debug("Task %d: desktop active, delaying auto-send", task_id)
+            return
 
-        # 10. Switch to chat
         try:
-            self.adapter.switch_chat(task.chat_name)
+            with self.adapter.automation_session(auto_send_idle):
+                # 10. Switch to chat
+                self.adapter.switch_chat(task.chat_name)
+
+                # 11. Verify session
+                current = self.adapter.get_current_chat_name()
+                if current != task.chat_name:
+                    logger.warning(
+                        "Task %d: session mismatch (%s != %s), retrying switch",
+                        task_id,
+                        current,
+                        task.chat_name,
+                    )
+                    time.sleep(0.5)
+                    self.adapter.switch_chat(task.chat_name)
+                    current = self.adapter.get_current_chat_name()
+                    if current != task.chat_name:
+                        update_task_status(
+                            conn,
+                            task_id,
+                            TaskStatus.FAILED,
+                            error_message="session_mismatch_persistent",
+                        )
+                        return
+
+                # 12. Send message
+                update_task_status(conn, task_id, TaskStatus.SENDING)
+                self.adapter.send_message(task.chat_name, task.reply_text)
+
+                # 13. Verify send
+                update_task_status(conn, task_id, TaskStatus.VERIFYING)
+                time.sleep(0.5)
+                verified = self._verify_send(task)
+        except WeChatBusyError:
+            logger.debug("Task %d: user became active, delaying auto-send", task_id)
+            update_task_status(conn, task_id, TaskStatus.WAITING_SEND)
+            return
         except WeChatSwitchError as exc:
             logger.error("Task %d: failed to switch chat: %s", task_id, exc)
             update_task_status(conn, task_id, TaskStatus.FAILED, error_message=str(exc))
             return
-
-        # 11. Verify session
-        current = self.adapter.get_current_chat_name()
-        if current != task.chat_name:
-            # Retry switch once
-            logger.warning("Task %d: session mismatch (%s != %s), retrying switch",
-                           task_id, current, task.chat_name)
-            time.sleep(0.5)
-            try:
-                self.adapter.switch_chat(task.chat_name)
-            except WeChatSwitchError:
-                update_task_status(conn, task_id, TaskStatus.FAILED, error_message="session_mismatch")
-                return
-            current = self.adapter.get_current_chat_name()
-            if current != task.chat_name:
-                update_task_status(conn, task_id, TaskStatus.FAILED, error_message="session_mismatch_persistent")
-                return
-
-        # 12. Send message
-        update_task_status(conn, task_id, TaskStatus.SENDING)
-        try:
-            self.adapter.send_message(task.chat_name, task.reply_text)
         except WeChatSendError as exc:
             logger.error("Task %d: send failed: %s", task_id, exc)
             update_task_status(conn, task_id, TaskStatus.FAILED, error_message=str(exc))
             return
 
-        # 13. Verify send
-        update_task_status(conn, task_id, TaskStatus.VERIFYING)
-        time.sleep(0.5)  # Brief wait for UI update
-
-        verified = self._verify_send(task)
         if verified:
             update_task_status(conn, task_id, TaskStatus.SENT, sent_at=datetime.utcnow())
             self.rate_limiter.record_send(task.chat_name, is_group)
@@ -281,6 +324,37 @@ class MessageSender:
         else:
             update_task_status(conn, task_id, TaskStatus.SEND_UNCERTAIN)
             logger.warning("Task %d: send unverified", task_id)
+
+    def _stage_draft(self, conn: Any, task: ReplyTask) -> None:
+        if not self.adapter.can_automate():
+            return
+        try:
+            self.adapter.stage_draft(task.chat_name, task.reply_text)
+        except WeChatBusyError:
+            return
+        except WeChatDraftConflictError:
+            logger.info(
+                "Task %d: input box already contains a human draft; leaving it untouched",
+                task.id,
+            )
+            update_task_status(
+                conn,
+                task.id,
+                TaskStatus.MANUAL,
+                reason_code="draft_input_occupied",
+            )
+            return
+        except WeChatError as exc:
+            logger.warning("Task %d: failed to stage draft: %s", task.id, exc)
+            return
+
+        update_task_status(
+            conn,
+            task.id,
+            TaskStatus.DRAFT,
+            reason_code=f"draft_staged:{task.reason_code}",
+        )
+        logger.info("Task %d: draft staged in %s input box", task.id, task.chat_name)
 
     def _verify_send(self, task: ReplyTask) -> bool:
         """Verify that the message was actually sent."""

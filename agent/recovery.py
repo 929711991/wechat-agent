@@ -22,7 +22,7 @@ from agent.config import get_config
 from agent.database import (
     get_conn,
     get_latest_boot,
-    get_pending_tasks,
+    get_recoverable_tasks,
     init_db,
     insert_message,
     save_boot,
@@ -175,7 +175,7 @@ class StartupRecovery:
     def recover(self) -> int:
         """Recover incomplete tasks. Returns count of recovered tasks."""
         conn = get_conn(self.db_path)
-        tasks = get_pending_tasks(conn, limit=200)
+        tasks = get_recoverable_tasks(conn, limit=200)
         recovered = 0
 
         # Group tasks by chat for tail checking
@@ -262,7 +262,11 @@ class StartupRecovery:
 
         reply_text = task.reply_text.strip()
         for msg in chat_tail:
-            if msg.get("type") == "self":
+            if (
+                msg.get("type") == "self"
+                or msg.get("attr") == "self"
+                or msg.get("direction") == "sent"
+            ):
                 msg_content = msg.get("content", "").strip()
                 if reply_text in msg_content or msg_content in reply_text:
                     return True

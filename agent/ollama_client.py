@@ -7,6 +7,7 @@ Structured JSON output with Pydantic validation.
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any
 
@@ -39,12 +40,12 @@ def call_ollama(
         "model": config.model,
         "prompt": prompt,
         "stream": config.stream,
+        "think": config.think,
         "options": {
             "temperature": config.temperature,
             "top_p": config.top_p,
             "num_ctx": config.num_ctx,
             "num_predict": config.max_tokens,
-            "think": config.think,
         },
         "format": "json",
     }
@@ -126,6 +127,3 @@ def check_ollama_available() -> bool:
     except Exception as exc:
         _logger.error("Ollama not available: %s", exc)
         return False
-
-
-import re as _re  # noqa: E402 — used in _parse_model_output

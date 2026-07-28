@@ -1,44 +1,30 @@
-"""Message listener for WeChat.
-
-Wraps wxauto4's listening mechanism. Callback only does:
-1. Extract fields
-2. Normalize message
-3. Determine if self-sent
-4. Generate fingerprint
-5. Write to SQLite
-6. Notify processing thread
-
-No Ollama calls, no WeChat send operations in callback.
-"""
+"""Whitelist message polling for wxauto4 free edition."""
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
+import time
+from collections import Counter
 from datetime import datetime
-from typing import Callable, Any
+from pathlib import Path
+from typing import Any, Callable
 
 from agent.config import get_config
 from agent.database import get_conn, init_db, insert_message
-from agent.models import (
-    BootManager,
-    Direction,
-    Message,
-    MessageType,
-    compute_fingerprint,
-    normalize_text,
-)
-from agent.wechat_adapter import WeChatAdapter, WeChatError
-from agent.logging_config import get_logger
+from agent.models import Direction, Message, MessageType
+from agent.policy import ContactMode, load_contacts
+from agent.recovery import BootManager
+from agent.wechat_adapter import WeChatAdapter, WeChatBusyError, WeChatError
 
-logger = get_logger("listener")
-
+logger = logging.getLogger("wechat_agent.listener")
 
 MessageCallback = Callable[[Message], None]
 
 
 class MessageListener:
-    """Listen for new WeChat messages and persist them."""
+    """Poll only configured chats and emit messages not present at startup."""
 
     def __init__(
         self,
@@ -53,261 +39,270 @@ class MessageListener:
         self.db_path = db_path
         self._running = False
         self._thread: threading.Thread | None = None
-        self._known_keys: set[str] = set()
-        self._error_count = 0
-        self._max_consecutive_errors = 3
-        self._pause_event = threading.Event()
+        self._snapshots: dict[str, list[str]] = {}
+        self._seen_counts: dict[str, Counter[str]] = {}
+        self._session_markers: dict[str, str] = {}
+        self._last_forced_poll: dict[str, float] = {}
         self._reconnect_required = False
+        self._error_count = 0
 
     def start(self) -> None:
-        """Start listening in a background thread."""
         if self._running:
-            logger.warning("Listener already running")
             return
-
         init_db(self.db_path)
         self._running = True
-        self._thread = threading.Thread(target=self._listen_loop, daemon=True)
+        self._thread = threading.Thread(
+            target=self._listen_loop, name="wechat-listener", daemon=True
+        )
         self._thread.start()
         logger.info("Message listener started")
 
     def stop(self) -> None:
-        """Stop listening."""
         self._running = False
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=5.0)
+            self._thread.join(timeout=5)
         logger.info("Message listener stopped")
-
-    def pause(self) -> None:
-        """Pause processing (keep listening)."""
-        self._pause_event.set()
-
-    def resume(self) -> None:
-        """Resume processing."""
-        self._pause_event.clear()
-
-    def is_paused(self) -> bool:
-        return self._pause_event.is_set()
 
     def reconnect_needed(self) -> bool:
         return self._reconnect_required
 
     def reset_reconnect(self) -> None:
         self._reconnect_required = False
+        self._error_count = 0
 
     def _listen_loop(self) -> None:
-        """Main listen loop using wxauto4's built-in listener."""
+        chats = self._listen_chats()
+        if not chats:
+            logger.warning("No enabled contacts configured; listener is idle")
+            return
+
+        logger.info(
+            "Listening to chats: %s (UI polling waits for desktop idle)",
+            ", ".join(chats),
+        )
+
         while self._running:
             try:
-                self._listen_once()
+                sessions = self.adapter.get_session_snapshot()
+                self._poll_changed_chats(chats, sessions)
                 self._error_count = 0
             except WeChatError as exc:
                 self._error_count += 1
-                logger.error(
-                    "WeChat error in listener (%d/%d): %s",
-                    self._error_count,
-                    self._max_consecutive_errors,
-                    exc,
-                )
-                if self._error_count >= self._max_consecutive_errors:
-                    logger.critical(
-                        "Max consecutive errors reached, requesting reconnect"
-                    )
+                logger.error("Reading WeChat sessions failed: %s", exc)
+                if self._error_count >= get_config().recovery.max_consecutive_errors:
                     self._reconnect_required = True
-                    time.sleep(self._get_config().recovery.check_interval_seconds)
-            except Exception as exc:
-                self._error_count += 1
-                logger.error("Unexpected error in listener: %s", exc, exc_info=True)
-                time.sleep(1.0)
+                    self._running = False
+                    return
+            time.sleep(2)
 
-        logger.info("Listen loop exited")
+    def _listen_chats(self) -> list[str]:
+        contacts = load_contacts()
+        enabled = [
+            name for name, contact in contacts.items()
+            if contact.mode != ContactMode.DISABLED
+        ]
+        configured = get_config().wechat.listen_chats
+        return [name for name in enabled if not configured or name in configured]
 
-    def _listen_once(self) -> None:
-        """One iteration of the listen loop."""
-        from wxauto import WeChat  # type: ignore[import-untyped]
-
-        wx = WeChat()
-        boot = self.boot_mgr.get_current_boot()
-
-        # Build baseline from current chat tail
-        baseline_time = boot.started_at if boot else datetime.utcnow() - __import__("datetime").timedelta(seconds=300)
-
-        # Use wxauto4's GetListenMessage or polling approach
-        # Since wxauto4's listening is callback-based, we poll periodically
-        poll_interval = 1.0  # 1 second
-
-        known_messages = set()
-        # Initial scan of recent messages
-        self._initial_scan(wx, baseline_time, known_messages)
-
-        logger.info("Entering polling mode (baseline: %s)", baseline_time.isoformat())
-
-        while self._running:
-            if self._pause_event.is_set():
-                time.sleep(poll_interval)
-                continue
-
-            try:
-                new_msgs = self._poll_new_messages(wx, known_messages, baseline_time)
-                for msg in new_msgs:
-                    self._process_message(msg)
-            except Exception as exc:
-                logger.debug("Poll iteration error: %s", exc)
-
-            time.sleep(poll_interval)
-
-    def _initial_scan(
-        self, wx: Any, baseline: datetime, known: set[str]
+    def _poll_changed_chats(
+        self,
+        chats: list[str],
+        sessions: dict[str, dict[str, Any]],
     ) -> None:
-        """Initial scan to populate known messages and detect post-baseline messages."""
-        try:
-            chat_list = wx.GetChatList()
-        except Exception:
-            chat_list = []
+        now = time.monotonic()
+        for chat_name in chats:
+            if not self._running:
+                return
 
-        config = get_config()
-        listen_chats = config.wechat.listen_chats if config.wechat.listen_chats else None
-
-        for chat_name in chat_list[:20]:  # Limit to 20 chats for initial scan
-            if listen_chats and chat_name not in listen_chats:
-                # Still need to check contacts list
-                continue
+            info = sessions.get(chat_name, {})
+            marker = self._session_marker(info)
+            previous_marker = self._session_markers.get(chat_name)
+            forced = now - self._last_forced_poll.get(chat_name, 0.0) >= 30.0
+            changed = marker != previous_marker
+            has_new = bool(info.get("isnew") or info.get("new_count"))
 
             try:
-                msgs = wx.GetAllMessage(chat_name, last_msg_count=20)
-                for m in msgs:
-                    msg_time = self._parse_message_time(m)
-                    if msg_time and msg_time < baseline:
-                        continue
-                    key = self._make_key(m, chat_name)
-                    known.add(key)
-            except Exception as exc:
-                logger.debug("Initial scan for %s failed: %s", chat_name, exc)
+                if chat_name not in self._snapshots:
+                    self._establish_baseline(chat_name)
+                elif changed or has_new or forced:
+                    self._poll_chat(chat_name)
+                else:
+                    continue
+            except WeChatBusyError:
+                continue
 
-    def _poll_new_messages(
-        self, wx: Any, known: set[str], baseline: datetime
-    ) -> list[dict[str, Any]]:
-        """Poll for new messages. Returns list of new raw message dicts."""
-        result = []
-        try:
-            chat_list = wx.GetListenMessage()
-        except Exception:
-            return result
+            self._session_markers[chat_name] = marker
+            self._last_forced_poll[chat_name] = now
 
-        for chat_name, msgs in (chat_list or []):
-            if isinstance(msgs, list):
-                for m in msgs:
-                    key = self._make_key(m, chat_name)
-                    if key in known:
-                        continue
-                    known.add(key)
-                    result.append({"chat": chat_name, "msg": m})
+    def _establish_baseline(self, chat_name: str) -> None:
+        messages = self.adapter.get_chat_messages(chat_name, last_msg_count=30)
+        signatures = [self._message_signature(raw) for raw in messages]
+        self._snapshots[chat_name] = signatures
+        self._seen_counts[chat_name] = Counter(signatures)
+        logger.info("Baseline established for %s", chat_name)
 
+    @staticmethod
+    def _session_marker(info: dict[str, Any]) -> str:
+        return "\0".join(
+            str(info.get(key, ""))
+            for key in ("time", "content", "isnew", "new_count")
+        )
+
+    def _poll_chat(self, chat_name: str) -> None:
+        messages = self.adapter.get_chat_messages(chat_name, last_msg_count=30)
+        current = [self._message_signature(raw) for raw in messages]
+        previous = self._snapshots.get(chat_name, [])
+        if current == previous:
+            return
+
+        start_index = self._new_message_start(previous, current)
+        self._snapshots[chat_name] = current
+        if start_index is None:
+            self._merge_seen_counts(chat_name, current)
+            logger.warning(
+                "Message view for %s changed without overlap; rebased safely",
+                chat_name,
+            )
+            return
+
+        new_indexes = self._unseen_indexes(
+            current,
+            self._seen_counts.setdefault(chat_name, Counter()),
+            start_index,
+        )
+        for index in new_indexes:
+            raw = messages[index]
+            self._process_message(
+                chat_name, raw, self._make_key(raw, chat_name)
+            )
+
+    @staticmethod
+    def _message_signature(raw: dict[str, Any]) -> str:
+        payload = "\0".join(
+            [
+                str(raw.get("sender", "")),
+                str(raw.get("type", "")),
+                str(raw.get("attr", "")),
+                str(raw.get("time", "")),
+                str(raw.get("content", "")),
+            ]
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _merge_seen_counts(self, chat_name: str, current: list[str]) -> None:
+        known = self._seen_counts.setdefault(chat_name, Counter())
+        for signature, count in Counter(current).items():
+            known[signature] = max(known[signature], count)
+
+    @staticmethod
+    def _unseen_indexes(
+        current: list[str],
+        known: Counter[str],
+        start_index: int,
+    ) -> list[int]:
+        current_counts = Counter(current)
+        allowances = {
+            signature: max(0, count - known[signature])
+            for signature, count in current_counts.items()
+        }
+        for signature, count in current_counts.items():
+            known[signature] = max(known[signature], count)
+
+        result: list[int] = []
+        for index in range(start_index, len(current)):
+            signature = current[index]
+            if allowances[signature] > 0:
+                result.append(index)
+                allowances[signature] -= 1
         return result
 
-    def _process_message(self, raw: dict[str, Any]) -> None:
-        """Process a new message: create Message object, persist, notify."""
-        chat_name = raw["chat"]
-        m = raw["msg"]
+    @staticmethod
+    def _suffix_prefix_overlap(previous: list[str], current: list[str]) -> int:
+        for size in range(min(len(previous), len(current)), 0, -1):
+            if previous[-size:] == current[:size]:
+                return size
+        return 0
 
-        msg_type = self._classify_message(m)
-        direction = Direction.SENT if m.get("type") == "self" else Direction.RECEIVED
-        sender_name = m.get("sender", chat_name) if direction == Direction.RECEIVED else "self"
+    @classmethod
+    def _new_message_start(
+        cls, previous: list[str], current: list[str]
+    ) -> int | None:
+        if not previous:
+            return 0
+        overlap = cls._suffix_prefix_overlap(previous, current)
+        if overlap:
+            return overlap
 
-        msg = Message(
-            message_key=self._make_key(m, chat_name),
+        # WeChat may prepend newly rendered old history. Anchor on the last
+        # previously observed message and only accept items after it.
+        last_seen = previous[-1]
+        for index in range(len(current) - 1, -1, -1):
+            if current[index] == last_seen:
+                return index + 1
+        return None
+
+    def _process_message(
+        self, chat_name: str, raw: dict[str, Any], message_key: str
+    ) -> None:
+        message_type = self._classify_message(raw)
+        direction = (
+            Direction.SENT
+            if raw.get("direction") == "sent" or raw.get("attr") == "self"
+            else Direction.RECEIVED
+        )
+        content = str(raw.get("content", ""))
+        status = "received"
+        if message_type != MessageType.TEXT:
+            status = "unsupported"
+            content = content or f"[{raw.get('type', 'unsupported')}]"
+
+        message = Message(
+            message_key=message_key,
             boot_id=self.boot_mgr.boot_id,
             chat_name=chat_name,
-            sender_name=sender_name,
-            message_type=msg_type,
-            content=m.get("content", ""),
+            sender_name=(
+                "self" if direction == Direction.SENT
+                else str(raw.get("sender") or chat_name)
+            ),
+            message_type=message_type,
+            content=content,
             direction=direction,
-            message_time=self._parse_message_time(m),
+            status=status,
+            message_time=None,
             received_at=datetime.utcnow(),
         )
 
-        if msg_type != MessageType.TEXT or not msg.content.strip():
-            # Save but mark as unsupported/system
-            if msg_type != MessageType.TEXT:
-                msg.content = f"[{msg_type.value}]"
-            self._persist_and_notify(msg)
-            return
+        conn = get_conn(self.db_path)
+        if insert_message(conn, message):
+            logger.info(
+                "New message: %s/%s [%s]",
+                chat_name,
+                message.sender_name,
+                message.message_type.value,
+            )
+            self.on_message(message)
 
-        # Skip self-sent messages from auto-processing
-        if direction == Direction.SENT:
-            self._persist_and_notify(msg)
-            return
-
-        # Check if message is from baseline or too old
-        if msg.message_time and self.boot_mgr.baseline_message_time:
-            if msg.message_time < self.boot_mgr.baseline_message_time:
-                # Message predates baseline — save but don't process
-                msg.status = "pre_baseline"
-                self._persist_and_notify(msg)
-                return
-
-        # Check age
-        config = get_config()
-        if msg.message_time:
-            age = datetime.utcnow() - msg.message_time
-            if age.total_seconds() > config.storage.old_message_max_age_seconds:
-                msg.status = "too_old"
-                self._persist_and_notify(msg)
-                return
-
-        # Normal processing
-        self._persist_and_notify(msg)
-
-    def _persist_and_notify(self, msg: Message) -> None:
-        """Persist message to DB and notify callback."""
-        try:
-            conn = get_conn(self.db_path)
-            inserted = insert_message(conn, msg)
-            if inserted:
-                logger.debug(
-                    "New message: %s/%s [%s] %s",
-                    msg.chat_name,
-                    msg.sender_name,
-                    msg.message_type.value,
-                    msg.content[:80],
-                )
-                # Notify processing thread
-                self.on_message(msg)
-        except Exception as exc:
-            logger.error("Failed to persist message: %s", exc, exc_info=True)
-
-    def _classify_message(self, raw: dict[str, Any]) -> MessageType:
-        """Classify a raw wxauto4 message into our MessageType."""
-        msg_type = raw.get("type", "text")
-        if msg_type in ("text", "self"):
+    @staticmethod
+    def _classify_message(raw: dict[str, Any]) -> MessageType:
+        raw_type = str(raw.get("type", "")).lower()
+        if raw_type == "text":
             return MessageType.TEXT
-        elif msg_type in ("sys", "system", "notification"):
+        if raw_type in {"time", "system", "sys", "notification"}:
             return MessageType.SYSTEM
+        return MessageType.UNSUPPORTED
+
+    @staticmethod
+    def _make_key(raw: dict[str, Any], chat_name: str) -> str:
+        raw_id = str(raw.get("id", "")).strip()
+        if raw_id:
+            payload = f"{chat_name}\0{raw_id}"
         else:
-            return MessageType.UNSUPPORTED
-
-    def _parse_message_time(self, raw: dict[str, Any]) -> datetime | None:
-        """Parse message time from wxauto4 message."""
-        time_str = raw.get("time") or raw.get("message_time")
-        if not time_str:
-            return None
-        try:
-            return datetime.fromisoformat(time_str)
-        except (ValueError, TypeError):
-            return None
-
-    def _make_key(self, raw: dict[str, Any], chat_name: str) -> str:
-        """Create a unique message key."""
-        content = raw.get("content", "")
-        sender = raw.get("sender", "unknown")
-        msg_time = self._parse_message_time(raw)
-        time_str = msg_time.isoformat() if msg_time else "no-time"
-        payload = f"{chat_name}\x00{sender}\x00{content}\x00{time_str}"
-        import hashlib
+            payload = "\0".join(
+                [
+                    chat_name,
+                    str(raw.get("sender", "")),
+                    str(raw.get("type", "")),
+                    str(raw.get("content", "")),
+                ]
+            )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-    def _get_config(self):
-        return get_config()
-
-
-import time as _time  # noqa: E402

@@ -16,6 +16,7 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from agent.config import get_config
@@ -268,6 +269,44 @@ class MessageProcessor:
 
     def _process_single(self, msg: Message) -> None:
         """Process a single message through the pipeline."""
+        # A manual reply owns the conversation and cancels unsent automation.
+        if msg.direction == Direction.SENT:
+            conn = get_conn(self.db_path)
+            recent_auto = conn.execute(
+                """SELECT 1 FROM reply_task
+                   WHERE chat_name = ? AND status = ? AND reply_text = ?
+                     AND sent_at >= ?
+                   LIMIT 1""",
+                (
+                    msg.chat_name,
+                    TaskStatus.SENT.value,
+                    msg.content,
+                    (datetime.utcnow() - timedelta(minutes=2)).isoformat(),
+                ),
+            ).fetchone()
+            if recent_auto is None:
+                record_human_reply(conn, msg.chat_name)
+                conn.execute(
+                    """UPDATE reply_task
+                       SET status = ?, reason_code = ?, updated_at = ?
+                       WHERE chat_name = ? AND status IN (?, ?, ?, ?)""",
+                    (
+                        TaskStatus.CANCELLED_BY_USER.value,
+                        "human_reply",
+                        datetime.utcnow().isoformat(),
+                        msg.chat_name,
+                        TaskStatus.PENDING.value,
+                        TaskStatus.ANALYZING.value,
+                        TaskStatus.DRAFT.value,
+                        TaskStatus.WAITING_SEND.value,
+                    ),
+                )
+                logger.info(
+                    "Manual reply detected for %s; unsent tasks cancelled",
+                    msg.chat_name,
+                )
+            return
+
         # Skip non-text
         if msg.message_type != MessageType.TEXT:
             return
@@ -356,7 +395,13 @@ class TaskAnalyzer:
     def _analyze_task(self, conn: Any, task: ReplyTask) -> bool:
         """Analyze a single task."""
         # Mark as analyzing
-        update_task_status(conn, task.id, TaskStatus.ANALYZING, analysis_started_at=datetime.utcnow())
+        analysis_started_at = datetime.utcnow()
+        update_task_status(
+            conn,
+            task.id,
+            TaskStatus.ANALYZING,
+            analysis_started_at=analysis_started_at,
+        )
 
         # Check contact config
         contact = get_contact_config(task.chat_name)
@@ -397,19 +442,54 @@ class TaskAnalyzer:
             update_task_status(conn, task.id, TaskStatus.MANUAL, reason_code="ollama_failed")
             return True
 
+        conversation = get_conversation(conn, task.chat_name)
+        if (
+            conversation
+            and conversation.last_human_reply_at
+            and conversation.last_human_reply_at >= analysis_started_at
+        ):
+            logger.info(
+                "Task %d cancelled because a human replied during analysis",
+                task.id,
+            )
+            update_task_status(
+                conn,
+                task.id,
+                TaskStatus.CANCELLED_BY_USER,
+                reason_code="human_reply_during_analysis",
+            )
+            return True
+
         # Validate output
         is_valid, reason = validate_reply_output(result.reply)
         if not is_valid and result.action == Action.REPLY:
             logger.warning("Task %d: invalid reply output (%s), downgrading to MANUAL", task.id, reason)
             result.action = Action.MANUAL
-            result.reason_code = f"invalid_reply:{reason}"
+            result.reasonCode = f"invalid_reply:{reason}"
 
-        # Update task
+        if result.action == Action.IGNORE:
+            next_status = TaskStatus.IGNORED
+        elif result.action == Action.MANUAL:
+            next_status = TaskStatus.MANUAL
+        elif contact.mode in (ContactMode.DRAFT, ContactMode.MENTION):
+            next_status = TaskStatus.DRAFT
+        else:
+            check = check_auto_send_eligibility(
+                conn,
+                task.chat_name,
+                task.contact_mode,
+                result.action.value,
+                result.riskLevel.value,
+                result.confidence,
+            )
+            if check.allowed or check.reason in {"human_takeover", "cooldown"}:
+                next_status = TaskStatus.WAITING_SEND
+            else:
+                next_status = TaskStatus.MANUAL
+
         now = datetime.utcnow()
         update_task_status(
-            conn, task.id, TaskStatus.DRAFT if result.action == Action.IGNORED else (
-                TaskStatus.WAITING_SEND if self._can_auto_send(conn, task, result) else TaskStatus.MANUAL
-            ),
+            conn, task.id, next_status,
             action=result.action.value,
             risk_level=result.riskLevel.value,
             confidence=result.confidence,
@@ -420,14 +500,6 @@ class TaskAnalyzer:
         )
 
         return True
-
-    def _can_auto_send(self, conn: Any, task: ReplyTask, result: ModelOutput) -> bool:
-        """Check if this task qualifies for auto-send."""
-        check = check_auto_send_eligibility(
-            conn, task.chat_name, task.contact_mode,
-            result.action.value, result.riskLevel.value, result.confidence,
-        )
-        return check.allowed
 
     def _get_analyzable_tasks(self, conn: Any, limit: int) -> list[ReplyTask]:
         """Get tasks ready for analysis."""
