@@ -1,8 +1,88 @@
 from collections import Counter
+from contextlib import contextmanager
+import threading
+import time
 from unittest.mock import MagicMock
 
+from agent.database import close_conn, init_db
 from agent.listener import MessageListener
 from agent.wechat_adapter import WeChatBusyError
+
+
+def test_listen_cycle_keeps_session_snapshot_and_chat_poll_in_one_automation_session(
+    tmp_path,
+):
+    close_conn()
+    init_db(tmp_path / "listener.db")
+    events = []
+    adapter = MagicMock()
+
+    @contextmanager
+    def automation_session(**kwargs):
+        events.append(("enter", kwargs))
+        yield
+        events.append(("exit", kwargs))
+
+    adapter.automation_session.side_effect = automation_session
+    adapter.get_session_snapshot.side_effect = lambda: (
+        events.append(("snapshot", None))
+        or {
+            "Alice": {
+                "time": "10:00",
+                "content": "",
+                "isnew": False,
+                "new_count": 0,
+            }
+        }
+    )
+    adapter.get_chat_messages.side_effect = lambda *args, **kwargs: (
+        events.append(("messages", args[0])) or []
+    )
+    listener = MessageListener(
+        adapter, MagicMock(), MagicMock(), tmp_path / "listener.db"
+    )
+    listener._listen_chats = MagicMock(return_value=["Alice"])
+    listener._running = True
+    thread = threading.Thread(target=listener._listen_loop)
+    thread.start()
+
+    deadline = time.monotonic() + 2
+    while not any(event[0] == "messages" for event in events):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    listener._running = False
+    thread.join(timeout=3)
+
+    assert [event[0] for event in events[:4]] == [
+        "enter",
+        "snapshot",
+        "messages",
+        "exit",
+    ]
+    assert events[0][1] == {
+        "allow_wechat_foreground": True,
+        "allow_missing_foreground": True,
+    }
+
+
+def test_busy_outer_poll_does_not_request_reconnect(tmp_path):
+    close_conn()
+    init_db(tmp_path / "listener.db")
+    adapter = MagicMock()
+    adapter.automation_session.side_effect = WeChatBusyError("active")
+    listener = MessageListener(
+        adapter, MagicMock(), MagicMock(), tmp_path / "listener.db"
+    )
+    listener._listen_chats = MagicMock(return_value=["Alice"])
+    listener._running = True
+    thread = threading.Thread(target=listener._listen_loop)
+    thread.start()
+    time.sleep(0.1)
+    listener._running = False
+    thread.join(timeout=3)
+
+    assert listener.reconnect_needed() is False
+    adapter.get_session_snapshot.assert_not_called()
 
 
 def test_message_snapshot_unchanged_has_full_overlap():
@@ -46,6 +126,7 @@ def test_stable_count_allows_added_duplicate_message():
 
 
 def test_unchanged_session_does_not_switch_chat(tmp_path):
+    init_db(tmp_path / "listener.db")
     adapter = MagicMock()
     adapter.get_chat_messages.return_value = []
     listener = MessageListener(
@@ -64,6 +145,7 @@ def test_unchanged_session_does_not_switch_chat(tmp_path):
 
 
 def test_busy_desktop_leaves_changed_session_pending(tmp_path):
+    init_db(tmp_path / "listener.db")
     adapter = MagicMock()
     adapter.get_chat_messages.return_value = []
     listener = MessageListener(
@@ -82,3 +164,163 @@ def test_busy_desktop_leaves_changed_session_pending(tmp_path):
     listener._poll_changed_chats(["Alice"], {"Alice": changed})
 
     assert listener._session_markers["Alice"] == old_marker
+
+
+def test_contact_absent_from_session_list_does_not_block_visible_chat(tmp_path):
+    init_db(tmp_path / "listener.db")
+    adapter = MagicMock()
+    adapter.get_chat_messages.return_value = []
+    listener = MessageListener(
+        adapter, MagicMock(), MagicMock(), tmp_path / "listener.db"
+    )
+    listener._running = True
+
+    listener._poll_changed_chats(
+        ["Absent", "Visible"],
+        {"Visible": {"time": "10:00", "content": "", "isnew": False, "new_count": 0}},
+    )
+
+    adapter.get_chat_messages.assert_called_once_with("Visible", last_msg_count=30)
+
+
+def test_unread_chat_is_polled_before_baseline_only_chat(tmp_path):
+    init_db(tmp_path / "listener.db")
+    adapter = MagicMock()
+    adapter.get_chat_messages.return_value = []
+    listener = MessageListener(
+        adapter, MagicMock(), MagicMock(), tmp_path / "listener.db"
+    )
+    listener._running = True
+
+    listener._poll_changed_chats(
+        ["BaselineFirst", "UnreadSecond"],
+        {
+            "BaselineFirst": {
+                "time": "10:00", "content": "old", "isnew": False, "new_count": 0,
+            },
+            "UnreadSecond": {
+                "time": "10:01", "content": "new", "isnew": True, "new_count": 1,
+            },
+        },
+    )
+
+    assert adapter.get_chat_messages.call_args_list[0].args[0] == "UnreadSecond"
+
+
+def test_initial_unread_session_emits_only_unread_text_messages(tmp_path):
+    init_db(tmp_path / "listener.db")
+    adapter = MagicMock()
+    old_received = {
+        "sender": "Alice", "content": "old", "type": "text",
+        "attr": "", "direction": "received",
+    }
+    old_sent = {
+        "sender": "self", "content": "sent", "type": "text",
+        "attr": "self", "direction": "sent",
+    }
+    new_received = {
+        "sender": "Alice", "content": "new", "type": "text",
+        "attr": "", "direction": "received",
+    }
+    adapter.get_chat_messages.return_value = [old_received, old_sent, new_received]
+    listener = MessageListener(
+        adapter,
+        MagicMock(),
+        MagicMock(),
+        tmp_path / "listener.db",
+    )
+    listener._running = True
+    listener._process_message = MagicMock()
+
+    listener._poll_changed_chats(
+        ["Alice"],
+        {"Alice": {"time": "10:01", "content": "new", "isnew": True, "new_count": 1}},
+    )
+
+    listener._process_message.assert_called_once_with(
+        "Alice", new_received, listener._make_key(new_received, "Alice")
+    )
+    assert listener._snapshots["Alice"]
+
+
+def test_initial_session_without_unread_marker_stays_baseline_only(tmp_path):
+    init_db(tmp_path / "listener.db")
+    adapter = MagicMock()
+    old_received = {
+        "sender": "Alice", "content": "old", "type": "text",
+        "attr": "", "direction": "received",
+    }
+    adapter.get_chat_messages.return_value = [old_received]
+    listener = MessageListener(
+        adapter,
+        MagicMock(),
+        MagicMock(),
+        tmp_path / "listener.db",
+    )
+    listener._running = True
+    listener._process_message = MagicMock()
+
+    listener._poll_changed_chats(
+        ["Alice"],
+        {"Alice": {"time": "10:00", "content": "old", "isnew": "false", "new_count": "0"}},
+    )
+
+    listener._process_message.assert_not_called()
+
+
+def test_checkpoint_restores_tail_and_emits_message_received_while_restarting(tmp_path):
+    db_path = tmp_path / "listener.db"
+    init_db(db_path)
+    old_received = {
+        "sender": "Alice", "content": "old", "type": "text",
+        "attr": "", "direction": "received",
+    }
+    new_received = {
+        "sender": "Alice", "content": "new", "type": "text",
+        "attr": "", "direction": "received",
+    }
+    initial_info = {"time": "10:00", "content": "old", "isnew": False, "new_count": 0}
+    updated_info = {"time": "10:01", "content": "new", "isnew": False, "new_count": 0}
+
+    first_adapter = MagicMock()
+    first_adapter.get_chat_messages.return_value = [old_received]
+    first_listener = MessageListener(
+        first_adapter, MagicMock(), MagicMock(), db_path
+    )
+    first_listener._running = True
+    first_listener._poll_changed_chats(["Alice"], {"Alice": initial_info})
+
+    second_adapter = MagicMock()
+    second_adapter.get_chat_messages.return_value = [old_received, new_received]
+    second_listener = MessageListener(
+        second_adapter, MagicMock(), MagicMock(), db_path
+    )
+    second_listener._process_message = MagicMock()
+    second_listener._restore_checkpoints(["Alice"])
+    second_listener._running = True
+    second_listener._poll_changed_chats(["Alice"], {"Alice": updated_info})
+
+    second_listener._process_message.assert_called_once_with(
+        "Alice", new_received, second_listener._make_key(new_received, "Alice")
+    )
+
+
+def test_rebased_view_recovers_session_marked_unread_message(tmp_path):
+    db_path = tmp_path / "listener.db"
+    init_db(db_path)
+    adapter = MagicMock()
+    new_received = {
+        "sender": "Alice", "content": "new", "type": "text",
+        "attr": "", "direction": "received",
+    }
+    adapter.get_chat_messages.return_value = [new_received]
+    listener = MessageListener(adapter, MagicMock(), MagicMock(), db_path)
+    listener._snapshots["Alice"] = ["missing-anchor"]
+    listener._seen_counts["Alice"] = Counter(["missing-anchor"])
+    listener._process_message = MagicMock()
+
+    listener._poll_chat("Alice", unread_count=1)
+
+    listener._process_message.assert_called_once_with(
+        "Alice", new_received, listener._make_key(new_received, "Alice")
+    )

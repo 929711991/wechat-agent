@@ -47,15 +47,23 @@ def capture_desktop_state() -> DesktopState:
 
 def is_wechat_foreground(state: DesktopState | None = None) -> bool:
     state = state or capture_desktop_state()
-    return state.foreground_process in {"weixin.exe", "wechat.exe"}
+    return state.foreground_process in {
+        "weixin.exe",
+        "wechat.exe",
+        "wechatappex.exe",
+    }
 
 
-def can_automate(min_idle_seconds: float) -> bool:
+def can_automate(
+    min_idle_seconds: float,
+    allow_wechat_foreground: bool = False,
+    allow_missing_foreground: bool = False,
+) -> bool:
     state = capture_desktop_state()
     return (
-        bool(state.foreground_hwnd)
+        (bool(state.foreground_hwnd) or allow_missing_foreground)
         and state.idle_seconds >= min_idle_seconds
-        and not is_wechat_foreground(state)
+        and (allow_wechat_foreground or not is_wechat_foreground(state))
     )
 
 

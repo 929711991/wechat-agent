@@ -265,12 +265,20 @@ class MessageSender:
 
         # 9. Wait until the desktop has been idle for the configured duration.
         auto_send_idle = self.config.wechat.auto_send_idle_seconds
-        if not self.adapter.can_automate(auto_send_idle):
+        if not self.adapter.can_automate(
+            auto_send_idle,
+            allow_wechat_foreground=True,
+            allow_missing_foreground=True,
+        ):
             logger.debug("Task %d: desktop active, delaying auto-send", task_id)
             return
 
         try:
-            with self.adapter.automation_session(auto_send_idle):
+            with self.adapter.automation_session(
+                auto_send_idle,
+                allow_wechat_foreground=True,
+                allow_missing_foreground=True,
+            ):
                 # 10. Switch to chat
                 self.adapter.switch_chat(task.chat_name)
 

@@ -14,7 +14,7 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Generator, Iterator
+from typing import Any, Generator, Iterator, Mapping
 
 from agent.models import (
     Action,
@@ -135,6 +135,14 @@ def init_db(db_path: str | Path) -> None:
             created_at           TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS listener_checkpoint (
+            chat_name            TEXT PRIMARY KEY,
+            snapshots_json       TEXT NOT NULL,
+            seen_counts_json     TEXT NOT NULL,
+            session_marker       TEXT NOT NULL DEFAULT '',
+            updated_at           TEXT NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_message_chat     ON message(chat_name);
         CREATE INDEX IF NOT EXISTS idx_message_received  ON message(received_at);
         CREATE INDEX IF NOT EXISTS idx_message_key       ON message(message_key);
@@ -174,6 +182,65 @@ def insert_message(conn: sqlite3.Connection, msg: Message) -> bool:
         ),
     )
     return cursor.rowcount > 0
+
+
+def save_listener_checkpoint(
+    conn: sqlite3.Connection,
+    chat_name: str,
+    snapshots: list[str],
+    seen_counts: Mapping[str, int],
+    session_marker: str,
+) -> None:
+    """Persist a chat-tail checkpoint so restarts do not lose the delta."""
+    conn.execute(
+        """INSERT INTO listener_checkpoint
+            (chat_name, snapshots_json, seen_counts_json, session_marker, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(chat_name) DO UPDATE SET
+             snapshots_json = excluded.snapshots_json,
+             seen_counts_json = excluded.seen_counts_json,
+             session_marker = excluded.session_marker,
+             updated_at = excluded.updated_at
+        """,
+        (
+            chat_name,
+            json.dumps(snapshots, ensure_ascii=False),
+            json.dumps(dict(seen_counts), ensure_ascii=False),
+            session_marker,
+            datetime.utcnow().isoformat(),
+        ),
+    )
+
+
+def load_listener_checkpoint(
+    conn: sqlite3.Connection,
+    chat_name: str,
+) -> tuple[list[str], dict[str, int], str] | None:
+    """Return a validated listener checkpoint, or None if none is available."""
+    row = conn.execute(
+        """SELECT snapshots_json, seen_counts_json, session_marker
+           FROM listener_checkpoint WHERE chat_name = ?""",
+        (chat_name,),
+    ).fetchone()
+    if row is None:
+        return None
+
+    try:
+        snapshots = json.loads(row["snapshots_json"])
+        seen_counts = json.loads(row["seen_counts_json"])
+        if not isinstance(snapshots, list) or not isinstance(seen_counts, dict):
+            return None
+        if not all(isinstance(item, str) for item in snapshots):
+            return None
+        normalized_counts = {
+            str(key): int(value)
+            for key, value in seen_counts.items()
+            if int(value) > 0
+        }
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+    return snapshots, normalized_counts, str(row["session_marker"] or "")
 
 
 def get_messages_since(

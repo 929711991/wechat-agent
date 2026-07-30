@@ -120,13 +120,22 @@ class WeChatAdapter:
             except Exception:
                 return None
 
-    def can_automate(self, min_idle_seconds: float | None = None) -> bool:
+    def can_automate(
+        self,
+        min_idle_seconds: float | None = None,
+        allow_wechat_foreground: bool = False,
+        allow_missing_foreground: bool = False,
+    ) -> bool:
         threshold = (
             min_idle_seconds
             if min_idle_seconds is not None
             else get_config().wechat.user_idle_seconds
         )
-        return can_automate(threshold)
+        return can_automate(
+            threshold,
+            allow_wechat_foreground,
+            allow_missing_foreground,
+        )
 
     def interaction_is_safe(self) -> bool:
         with self._lock:
@@ -144,14 +153,22 @@ class WeChatAdapter:
     def automation_session(
         self,
         min_idle_seconds: float | None = None,
+        allow_wechat_foreground: bool = False,
+        allow_missing_foreground: bool = False,
     ) -> Iterator[None]:
         """Serialize UI work and restore the user's chat/window afterwards."""
         with self._lock:
             self._require_initialized()
             outermost = self._interaction_depth == 0
             if outermost:
-                if not self.can_automate(min_idle_seconds):
-                    raise WeChatBusyError("Desktop is active or WeChat is foreground")
+                if not self.can_automate(
+                    min_idle_seconds,
+                    allow_wechat_foreground=allow_wechat_foreground,
+                    allow_missing_foreground=allow_missing_foreground,
+                ):
+                    raise WeChatBusyError(
+                        "Desktop is active, WeChat is foreground, or foreground is unavailable"
+                    )
                 self._desktop_state = capture_desktop_state()
                 self._original_chat = self._chat_name()
             self._interaction_depth += 1
@@ -187,7 +204,10 @@ class WeChatAdapter:
     def get_chat_messages(
         self, chat_name: str, last_msg_count: int = 20
     ) -> list[dict[str, Any]]:
-        with self.automation_session():
+        with self.automation_session(
+            allow_wechat_foreground=True,
+            allow_missing_foreground=True,
+        ):
             self._switch_chat_unlocked(chat_name)
             if not self.interaction_is_safe():
                 raise WeChatBusyError("User input detected during message polling")
