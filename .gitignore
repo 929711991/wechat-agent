@@ -12,6 +12,7 @@ data/*.db-wal
 data/*.db-shm
 data/instance.lock
 data/pause.flag
+data/stop.flag
 
 # Logs
 logs/*.log

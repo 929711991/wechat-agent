@@ -238,6 +238,13 @@ class TestStartupRecovery:
 
 
 class TestGracefulShutdown:
+    def test_programmatic_request(self):
+        shutdown = GracefulShutdown()
+
+        shutdown.request("test")
+
+        assert shutdown.should_stop()
+
     def test_shutdown_signal(self):
         """Shutdown should be triggered by signal."""
         shutdown = GracefulShutdown()

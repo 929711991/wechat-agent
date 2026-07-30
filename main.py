@@ -68,10 +68,17 @@ def main() -> int:
     # ── 3. Instance lock ────────────────────────────────────────────
     data_dir = resolve_data_dir(config)
     lock_path = data_dir / "instance.lock"
+    stop_flag_path = data_dir / "stop.flag"
     instance_lock = InstanceLock(lock_path)
     if not instance_lock.acquire():
         logger.error("Another instance is running. Exiting.")
         return 1
+    if stop_flag_path.exists():
+        try:
+            stop_flag_path.unlink()
+            logger.info("Removed stale stop flag")
+        except OSError as exc:
+            logger.warning("Failed to remove stale stop flag: %s", exc)
 
     # ── 4. Init database ────────────────────────────────────────────
     db_path = Path(config.storage.db_path)
@@ -189,6 +196,14 @@ def main() -> int:
     try:
         while not shutdown.should_stop():
             shutdown.wait(timeout=1.0)
+
+            if stop_flag_path.exists():
+                try:
+                    stop_flag_path.unlink()
+                except OSError as exc:
+                    logger.warning("Failed to remove stop flag: %s", exc)
+                shutdown.request("data/stop.flag")
+                continue
 
             # Periodic recovery check
             if int(time.time()) % config.recovery.check_interval_seconds == 0:

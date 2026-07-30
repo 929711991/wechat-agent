@@ -89,6 +89,7 @@ flowchart LR
 | `data/wechat_agent.db` | SQLite 主数据库 |
 | `data/instance.lock` | 单实例进程锁 |
 | `data/pause.flag` | 暂停发送标记 |
+| `data/stop.flag` | 请求安全停止的临时标记 |
 | `logs/app.log` | 主运行日志 |
 | `wxauto_logs/` | `wxauto4` 生成的界面自动化诊断日志 |
 | `backups/` | 数据和配置备份 |
@@ -277,8 +278,17 @@ New message: 联系人/发送者 [text]
 
 ### 停止项目
 
-如果通过命令窗口运行，可以按 `Ctrl+C`，或者关闭对应的启动窗口。正常停止会释放
-数据库连接和单实例锁。不要在项目仍运行时手动删除 `data/instance.lock`。
+直接双击项目根目录中的：
+
+```text
+停止微信助手.cmd
+```
+
+停止脚本会通知正在运行的项目依次停止监听、处理和发送线程，关闭数据库连接并释放
+单实例锁。它只停止微信助手，不会关闭微信客户端。
+
+如果通过命令窗口运行，也可以按 `Ctrl+C`。不要在项目仍运行时手动删除
+`data/instance.lock`，也不要直接结束所有 Python 进程。
 
 ### 暂停自动发送
 
@@ -476,7 +486,7 @@ Get-Content .\logs\app.log -Encoding utf8 -Tail 100
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-当前项目基线为 94 项测试通过。修改监听、发送、安全策略或数据库代码后应重新运行
+当前项目基线为 95 项测试通过。修改监听、发送、安全策略或数据库代码后应重新运行
 全部测试。
 
 ## 升级和回退

@@ -299,6 +299,11 @@ class GracefulShutdown:
         if self._lock:
             self._lock.release()
 
+    def request(self, reason: str = "external request") -> None:
+        """Request a graceful shutdown from inside the running application."""
+        logger.info("Graceful shutdown requested: %s", reason)
+        self._shutdown_event.set()
+
     def should_stop(self) -> bool:
         return self._shutdown_event.is_set()
 
