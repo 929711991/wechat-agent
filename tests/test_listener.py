@@ -4,8 +4,10 @@ import threading
 import time
 from unittest.mock import MagicMock
 
-from agent.database import close_conn, init_db
+from agent.database import close_conn, get_conn, init_db
 from agent.listener import MessageListener
+from agent.models import MessageType
+from agent.processor import MessageProcessor
 from agent.wechat_adapter import WeChatBusyError
 
 
@@ -232,7 +234,7 @@ def test_only_one_chat_is_switched_per_poll_cycle(tmp_path):
     assert "Bob" not in listener._snapshots
 
 
-def test_initial_unread_session_emits_only_unread_text_messages(tmp_path):
+def test_initial_unread_session_emits_only_marked_incoming_messages(tmp_path):
     init_db(tmp_path / "listener.db")
     adapter = MagicMock()
     old_received = {
@@ -266,6 +268,34 @@ def test_initial_unread_session_emits_only_unread_text_messages(tmp_path):
         "Alice", new_received, listener._make_key(new_received, "Alice")
     )
     assert listener._snapshots["Alice"]
+
+
+def test_initial_unread_image_is_retained_for_audit(tmp_path):
+    init_db(tmp_path / "listener.db")
+    adapter = MagicMock()
+    image = {
+        "id": "image-1",
+        "sender": "Alice",
+        "content": "图片",
+        "type": "image",
+        "attr": "",
+        "direction": "received",
+    }
+    adapter.get_chat_messages.return_value = [image]
+    listener = MessageListener(
+        adapter, MagicMock(), MagicMock(), tmp_path / "listener.db"
+    )
+    listener._running = True
+    listener._process_message = MagicMock()
+
+    listener._poll_changed_chats(
+        ["Alice"],
+        {"Alice": {"time": "10:01", "content": "[图片]", "isnew": True, "new_count": 1}},
+    )
+
+    listener._process_message.assert_called_once_with(
+        "Alice", image, listener._make_key(image, "Alice")
+    )
 
 
 def test_initial_session_without_unread_marker_stays_baseline_only(tmp_path):
@@ -379,3 +409,58 @@ def test_rebased_view_recovers_changed_session_preview_after_unread_was_cleared(
     listener._process_message.assert_called_once_with(
         "Alice", new_received, listener._make_key(new_received, "Alice")
     )
+
+
+def test_rebased_view_recovers_file_from_changed_session_preview(tmp_path):
+    db_path = tmp_path / "listener.db"
+    init_db(db_path)
+    adapter = MagicMock()
+    sent_file = {
+        "id": "file-1",
+        "sender": "self",
+        "content": "文件\n999.png\n微信电脑版",
+        "type": "file",
+        "attr": "self",
+        "direction": "sent",
+    }
+    adapter.get_chat_messages.return_value = [sent_file]
+    listener = MessageListener(adapter, MagicMock(), MagicMock(), db_path)
+    listener._snapshots["Alice"] = ["missing-anchor"]
+    listener._seen_counts["Alice"] = Counter(["missing-anchor"])
+    listener._process_message = MagicMock()
+
+    listener._poll_chat(
+        "Alice",
+        unread_count=0,
+        session_content="[文件]",
+    )
+
+    listener._process_message.assert_called_once_with(
+        "Alice", sent_file, listener._make_key(sent_file, "Alice")
+    )
+
+
+def test_received_file_is_persisted_but_never_creates_reply_task(tmp_path):
+    db_path = tmp_path / "listener.db"
+    init_db(db_path)
+    boot_mgr = MagicMock()
+    boot_mgr.boot_id = "boot-1"
+    on_message = MagicMock()
+    listener = MessageListener(MagicMock(), boot_mgr, on_message, db_path)
+    raw = {
+        "id": "file-2",
+        "sender": "Alice",
+        "content": "文件\n999.png",
+        "type": "file",
+        "attr": "",
+        "direction": "received",
+    }
+
+    listener._process_message("Alice", raw, listener._make_key(raw, "Alice"))
+
+    message = on_message.call_args.args[0]
+    assert message.message_type == MessageType.UNSUPPORTED
+    MessageProcessor(db_path)._process_single(message)
+    conn = get_conn(db_path)
+    assert conn.execute("SELECT COUNT(*) FROM message").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM reply_task").fetchone()[0] == 0

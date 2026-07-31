@@ -320,7 +320,7 @@ class MessageListener:
         self._seen_counts[chat_name] = Counter(signatures)
         logger.info("Baseline established for %s", chat_name)
 
-        for raw in self._startup_unread_texts(messages, unread_count):
+        for raw in self._unread_messages_from_marker(messages, unread_count):
             self._process_message(
                 chat_name, raw, self._make_key(raw, chat_name)
             )
@@ -345,20 +345,26 @@ class MessageListener:
         return int(bool(is_new))
 
     @staticmethod
-    def _startup_unread_texts(
+    def _unread_messages_from_marker(
         messages: list[dict[str, Any]], unread_count: int
     ) -> list[dict[str, Any]]:
-        """Return the newest incoming text messages covered by an unread marker."""
+        """Return incoming user messages covered by an unread marker.
+
+        Images, files, and other non-text messages are retained for audit but
+        remain unsupported by the reply processor.  Time separators and system
+        notifications are not counted as user messages.
+        """
         if unread_count <= 0:
             return []
 
-        incoming_texts = [
+        incoming_messages = [
             raw for raw in messages
-            if str(raw.get("type", "")).lower() == "text"
-            and raw.get("direction") != "sent"
+            if raw.get("direction") != "sent"
             and raw.get("attr") != "self"
+            and str(raw.get("type", "")).lower()
+            not in {"time", "system", "sys", "notification"}
         ]
-        return incoming_texts[-unread_count:]
+        return incoming_messages[-unread_count:]
 
     @staticmethod
     def _session_marker(info: dict[str, Any]) -> str:
@@ -383,7 +389,7 @@ class MessageListener:
         self._snapshots[chat_name] = current
         if start_index is None:
             self._merge_seen_counts(chat_name, current)
-            recovered = self._startup_unread_texts(messages, unread_count)
+            recovered = self._unread_messages_from_marker(messages, unread_count)
             recovery_source = "unread"
             if not recovered and session_content:
                 recovered = self._matching_session_preview(
@@ -426,23 +432,34 @@ class MessageListener:
         messages: list[dict[str, Any]],
         session_content: str,
     ) -> list[dict[str, Any]]:
-        """Recover the latest incoming text represented by a changed session preview."""
+        """Recover the latest message represented by a changed session preview."""
         hint = session_content.strip()
         if not hint:
             return []
+        normalized_hint = hint.strip("[]【】<> ").casefold()
         for raw in reversed(messages):
-            if (
-                str(raw.get("type", "")).lower() != "text"
-                or raw.get("direction") == "sent"
-                or raw.get("attr") == "self"
-            ):
+            raw_type = str(raw.get("type", "")).lower()
+            if raw_type in {"time", "system", "sys", "notification"}:
                 continue
             content = str(raw.get("content", "")).strip()
-            if content and (
-                content == hint
-                or content.startswith(hint)
-                or hint.startswith(content)
-            ):
+            normalized_content = content.strip("[]【】<> ").casefold()
+            type_aliases = {
+                "image": {"image", "图片"},
+                "picture": {"picture", "图片"},
+                "file": {"file", "文件"},
+                "video": {"video", "视频"},
+                "voice": {"voice", "语音"},
+            }.get(raw_type, {raw_type})
+            if (
+                normalized_content
+                and normalized_hint
+                and (
+                    normalized_content == normalized_hint
+                    or normalized_content.startswith(normalized_hint)
+                    or normalized_hint.startswith(normalized_content)
+                    or normalized_hint in normalized_content
+                )
+            ) or normalized_hint in type_aliases:
                 return [raw]
         return []
 
