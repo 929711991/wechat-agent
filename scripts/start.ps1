@@ -18,11 +18,14 @@ function Wait-ForUser {
 $ProjectDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $PythonExe = Join-Path $ProjectDir ".venv\Scripts\python.exe"
 $MainPy = Join-Path $ProjectDir "main.py"
-$LockFile = Join-Path $ProjectDir "data\instance.lock"
+$DataDir = Join-Path $ProjectDir "data"
+$LockFile = Join-Path $DataDir "instance.lock"
 $LogFile = Join-Path $ProjectDir "logs\app.log"
 $OllamaUrl = "http://127.0.0.1:11434/api/tags"
+$OllamaPidFile = Join-Path $DataDir "ollama-owned.json"
 
 Set-Location $ProjectDir
+New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
 
 if (-not (Test-Path -LiteralPath $PythonExe)) {
     Write-Host "启动失败：没有找到 Python 虚拟环境。" -ForegroundColor Red
@@ -64,6 +67,45 @@ function Test-OllamaService {
     }
 }
 
+function Stop-OwnedOllama {
+    if (-not (Test-Path -LiteralPath $OllamaPidFile)) {
+        return
+    }
+
+    try {
+        $ownership = Get-Content -LiteralPath $OllamaPidFile -Raw |
+            ConvertFrom-Json -ErrorAction Stop
+        $managedOllamaPid = [int]$ownership.pid
+        $managedStartTime = [string]$ownership.start_time_utc
+        $ollamaProcess = Get-Process -Id $managedOllamaPid -ErrorAction SilentlyContinue
+
+        if (
+            $null -eq $ollamaProcess -or
+            $ollamaProcess.ProcessName -ne "ollama" -or
+            $ollamaProcess.StartTime.ToUniversalTime().ToString("o") -ne $managedStartTime
+        ) {
+            Remove-Item -LiteralPath $OllamaPidFile -Force -ErrorAction SilentlyContinue
+            return
+        }
+
+        Write-Host "正在关闭由微信助手启动的 Ollama..." -ForegroundColor Yellow
+        Stop-Process -Id $managedOllamaPid -ErrorAction SilentlyContinue
+        $ollamaProcess.WaitForExit(5000) | Out-Null
+        if ($ollamaProcess.HasExited) {
+            Write-Host "Ollama 已关闭。" -ForegroundColor Green
+        }
+        else {
+            Write-Host "提醒：Ollama 未能在 5 秒内关闭。" -ForegroundColor Yellow
+        }
+    }
+    catch {
+        Write-Host "提醒：无法确认或关闭由微信助手启动的 Ollama。" -ForegroundColor Yellow
+    }
+    finally {
+        Remove-Item -LiteralPath $OllamaPidFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
 if (-not (Test-OllamaService)) {
     if (-not $SkipOllamaStart) {
         $ollamaCommand = Get-Command "ollama.exe" -ErrorAction SilentlyContinue
@@ -82,13 +124,28 @@ if (-not (Test-OllamaService)) {
 
         if ($OllamaExe) {
             Write-Host "正在启动本地模型服务 Ollama..." -ForegroundColor Yellow
-            Start-Process -FilePath $OllamaExe -ArgumentList "serve" -WindowStyle Hidden
+            $ollamaProcess = Start-Process `
+                -FilePath $OllamaExe `
+                -ArgumentList "serve" `
+                -WindowStyle Hidden `
+                -PassThru
+            $ownership = [PSCustomObject]@{
+                pid = $ollamaProcess.Id
+                start_time_utc = $ollamaProcess.StartTime.ToUniversalTime().ToString("o")
+            }
+            $ownership |
+                ConvertTo-Json |
+                Set-Content -LiteralPath $OllamaPidFile -Encoding utf8
             $deadline = [DateTime]::UtcNow.AddSeconds(15)
             while (
                 -not (Test-OllamaService) -and
                 [DateTime]::UtcNow -lt $deadline
             ) {
                 Start-Sleep -Milliseconds 500
+            }
+
+            if (-not (Test-OllamaService)) {
+                Stop-OwnedOllama
             }
         }
     }
@@ -110,12 +167,18 @@ Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "正在启动微信自动回复助手" -ForegroundColor Cyan
 Write-Host "项目目录：$ProjectDir"
 Write-Host "运行日志：$LogFile"
-Write-Host "停止助手：关闭此窗口或按 Ctrl+C"
+Write-Host "停止助手：双击“停止微信助手.cmd”或按 Ctrl+C"
 Write-Host "========================================" -ForegroundColor Cyan
 
 $env:PYTHONUTF8 = "1"
-& $PythonExe -u $MainPy
-$exitCode = $LASTEXITCODE
+$exitCode = 0
+try {
+    & $PythonExe -u $MainPy
+    $exitCode = $LASTEXITCODE
+}
+finally {
+    Stop-OwnedOllama
+}
 
 if ($exitCode -ne 0) {
     Write-Host "微信助手启动失败或异常退出，错误码：$exitCode" -ForegroundColor Red

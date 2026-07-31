@@ -20,11 +20,54 @@ $ProjectDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $LockFile = Join-Path $ProjectDir "data\instance.lock"
 $StopFlag = Join-Path $ProjectDir "data\stop.flag"
 $LogFile = Join-Path $ProjectDir "logs\app.log"
+$OllamaPidFile = Join-Path $ProjectDir "data\ollama-owned.json"
 
 Set-Location $ProjectDir
 
+function Stop-OwnedOllama {
+    if (-not (Test-Path -LiteralPath $OllamaPidFile)) {
+        return $false
+    }
+
+    try {
+        $ownership = Get-Content -LiteralPath $OllamaPidFile -Raw |
+            ConvertFrom-Json -ErrorAction Stop
+        $managedOllamaPid = [int]$ownership.pid
+        $managedStartTime = [string]$ownership.start_time_utc
+        $ollamaProcess = Get-Process -Id $managedOllamaPid -ErrorAction SilentlyContinue
+
+        if (
+            $null -eq $ollamaProcess -or
+            $ollamaProcess.ProcessName -ne "ollama" -or
+            $ollamaProcess.StartTime.ToUniversalTime().ToString("o") -ne $managedStartTime
+        ) {
+            Remove-Item -LiteralPath $OllamaPidFile -Force -ErrorAction SilentlyContinue
+            return $false
+        }
+
+        Write-Host "正在关闭由微信助手启动的 Ollama..." -ForegroundColor Yellow
+        Stop-Process -Id $managedOllamaPid -ErrorAction SilentlyContinue
+        $ollamaProcess.WaitForExit(5000) | Out-Null
+        if ($ollamaProcess.HasExited) {
+            Write-Host "Ollama 已关闭。" -ForegroundColor Green
+            return $true
+        }
+
+        Write-Host "提醒：Ollama 未能在 5 秒内关闭。" -ForegroundColor Yellow
+        return $false
+    }
+    catch {
+        Write-Host "提醒：无法确认或关闭由微信助手启动的 Ollama。" -ForegroundColor Yellow
+        return $false
+    }
+    finally {
+        Remove-Item -LiteralPath $OllamaPidFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
 if (-not (Test-Path -LiteralPath $LockFile)) {
     Write-Host "微信助手当前没有运行。" -ForegroundColor Yellow
+    Stop-OwnedOllama | Out-Null
     Wait-ForUser
     exit 0
 }
@@ -43,6 +86,7 @@ $agentProcess = Get-Process -Id $agentPid -ErrorAction SilentlyContinue
 if ($null -eq $agentProcess) {
     Remove-Item -LiteralPath $LockFile -Force -ErrorAction SilentlyContinue
     Write-Host "微信助手已经停止，残留的进程锁已清理。" -ForegroundColor Green
+    Stop-OwnedOllama | Out-Null
     Wait-ForUser
     exit 0
 }
@@ -61,6 +105,7 @@ if ($null -eq $agentProcess) {
     Remove-Item -LiteralPath $StopFlag -Force -ErrorAction SilentlyContinue
     Write-Host "微信助手已安全停止。" -ForegroundColor Green
     Write-Host "微信客户端仍然保持运行，不会被关闭。"
+    Stop-OwnedOllama | Out-Null
     Wait-ForUser
     exit 0
 }
