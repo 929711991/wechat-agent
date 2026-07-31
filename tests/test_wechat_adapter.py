@@ -3,7 +3,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from agent.wechat_adapter import WeChatAdapter, WeChatDraftConflictError
+from agent.wechat_adapter import (
+    WeChatAdapter,
+    WeChatBusyError,
+    WeChatDraftConflictError,
+)
 
 
 class ValuePattern:
@@ -51,3 +55,20 @@ def test_send_message_returns_wxauto_confirmation():
 
     assert adapter.send_message("Alice", "reply") is True
     wx.SendMsg.assert_called_once_with("reply")
+
+
+def test_automation_input_tolerance_never_bypasses_initial_idle_gate():
+    adapter = WeChatAdapter()
+    adapter._wx = MagicMock()
+    adapter._wx.ChatInfo.return_value = {"chat_name": "Alice"}
+    adapter.can_automate = MagicMock(return_value=False)
+
+    with pytest.raises(WeChatBusyError):
+        with adapter.automation_session(tolerate_automation_input=True):
+            pass
+
+    adapter.can_automate.assert_called_once_with(
+        None,
+        allow_wechat_foreground=False,
+        allow_missing_foreground=False,
+    )

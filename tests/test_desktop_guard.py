@@ -39,20 +39,7 @@ def test_missing_foreground_can_be_explicitly_allowed_when_idle():
         assert can_automate(15.0, allow_missing_foreground=True) is True
 
 
-def test_active_non_wechat_desktop_can_be_allowed_for_background_polling():
+def test_active_non_wechat_desktop_cannot_bypass_idle_gate():
     state = DesktopState(123, 100, 0.0, "code.exe")
     with patch("agent.desktop_guard.capture_desktop_state", return_value=state):
-        assert can_automate(15.0, allow_active_background=True) is True
-
-
-def test_active_wechat_foreground_still_blocks_background_polling():
-    state = DesktopState(123, 100, 0.0, "weixin.exe")
-    with patch("agent.desktop_guard.capture_desktop_state", return_value=state):
-        assert (
-            can_automate(
-                15.0,
-                allow_wechat_foreground=True,
-                allow_active_background=True,
-            )
-            is False
-        )
+        assert can_automate(15.0) is False

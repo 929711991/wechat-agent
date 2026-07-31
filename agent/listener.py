@@ -55,6 +55,7 @@ class MessageListener:
         self._reconnect_required = False
         self._error_count = 0
         self._sync_ready_logged = False
+        self._desktop_busy = False
 
     def start(self) -> None:
         if self._running:
@@ -97,14 +98,20 @@ class MessageListener:
 
         while self._running:
             try:
+                poll_started = time.monotonic()
                 # GetSession itself may update Windows' last-input timestamp.
                 # Keep the snapshot and all chat reads in one outer automation
                 # session so our own UI work cannot block the reads that follow.
+                # Starting the session still requires the configured user-idle
+                # period; the compatibility flag applies only after that gate.
                 with self.adapter.automation_session(
                     allow_wechat_foreground=True,
                     allow_missing_foreground=True,
-                    allow_active_background=True,
+                    tolerate_automation_input=True,
                 ):
+                    if self._desktop_busy:
+                        logger.info("UI polling resumed after the desktop became idle")
+                        self._desktop_busy = False
                     sessions = self.adapter.get_session_snapshot()
                     if not sessions:
                         self._empty_session_count += 1
@@ -121,10 +128,19 @@ class MessageListener:
                         self._poll_changed_chats(chats, sessions)
                         self._log_sync_readiness(chats, sessions)
                         self._error_count = 0
+                    logger.debug(
+                        "UI polling cycle completed in %.3fs",
+                        time.monotonic() - poll_started,
+                    )
             except WeChatBusyError:
                 # Normal while the user is typing or switching windows.  Keep
                 # every checkpoint pending and retry; never reconnect for this.
-                pass
+                if not self._desktop_busy:
+                    logger.info(
+                        "UI polling paused: waiting for %.1f seconds of user inactivity",
+                        get_config().wechat.user_idle_seconds,
+                    )
+                    self._desktop_busy = True
             except WeChatError as exc:
                 self._error_count += 1
                 logger.error("Reading WeChat sessions failed: %s", exc)
@@ -206,6 +222,7 @@ class MessageListener:
     ) -> None:
         now = time.monotonic()
         visible = [name for name in chats if name in sessions]
+        ui_read_attempted = False
 
         def priority(chat_name: str) -> tuple[int, int]:
             info = sessions[chat_name]
@@ -234,6 +251,21 @@ class MessageListener:
             unread_count = self._unread_count(info)
             has_new = unread_count > 0
 
+            needs_ui_read = (
+                chat_name not in self._snapshots
+                or changed
+                or has_new
+                or forced
+            )
+            if not needs_ui_read:
+                continue
+
+            # Limit each idle-gated session to one chat switch.  Remaining
+            # chats keep their markers pending and are prioritized next cycle.
+            if ui_read_attempted:
+                break
+            ui_read_attempted = True
+
             try:
                 if chat_name not in self._snapshots:
                     self._establish_baseline(chat_name, unread_count)
@@ -247,8 +279,6 @@ class MessageListener:
                             else ""
                         ),
                     )
-                else:
-                    continue
             except WeChatBusyError as exc:
                 self._report_sync_pending(chat_name, exc)
                 continue

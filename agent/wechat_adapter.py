@@ -67,7 +67,7 @@ class WeChatAdapter:
         self._interaction_depth = 0
         self._desktop_state: DesktopState | None = None
         self._original_chat: str | None = None
-        self._allow_active_background = False
+        self._tolerate_automation_input = False
 
     def initialize(self) -> None:
         try:
@@ -126,7 +126,6 @@ class WeChatAdapter:
         min_idle_seconds: float | None = None,
         allow_wechat_foreground: bool = False,
         allow_missing_foreground: bool = False,
-        allow_active_background: bool = False,
     ) -> bool:
         threshold = (
             min_idle_seconds
@@ -137,7 +136,6 @@ class WeChatAdapter:
             threshold,
             allow_wechat_foreground,
             allow_missing_foreground,
-            allow_active_background,
         )
 
     def interaction_is_safe(self) -> bool:
@@ -145,7 +143,10 @@ class WeChatAdapter:
             if self._interaction_depth == 0 or self._desktop_state is None:
                 return self.can_automate()
             current = capture_desktop_state()
-            if self._allow_active_background:
+            if self._tolerate_automation_input:
+                # Some wxauto reads update Windows' last-input timestamp.  Once
+                # an idle-gated session has started, tolerate only that artifact.
+                # A user bringing WeChat forward still aborts the operation.
                 return bool(current.foreground_hwnd) and (
                     current.foreground_hwnd == self._desktop_state.foreground_hwnd
                     or not is_wechat_foreground(current)
@@ -163,7 +164,7 @@ class WeChatAdapter:
         min_idle_seconds: float | None = None,
         allow_wechat_foreground: bool = False,
         allow_missing_foreground: bool = False,
-        allow_active_background: bool = False,
+        tolerate_automation_input: bool = False,
     ) -> Iterator[None]:
         """Serialize UI work and restore the user's chat/window afterwards."""
         with self._lock:
@@ -174,14 +175,13 @@ class WeChatAdapter:
                     min_idle_seconds,
                     allow_wechat_foreground=allow_wechat_foreground,
                     allow_missing_foreground=allow_missing_foreground,
-                    allow_active_background=allow_active_background,
                 ):
                     raise WeChatBusyError(
                         "Desktop is active, WeChat is foreground, or foreground is unavailable"
                     )
                 self._desktop_state = capture_desktop_state()
                 self._original_chat = self._chat_name()
-                self._allow_active_background = allow_active_background
+                self._tolerate_automation_input = tolerate_automation_input
             self._interaction_depth += 1
 
             try:
@@ -193,7 +193,7 @@ class WeChatAdapter:
                     original_chat = self._original_chat
                     self._desktop_state = None
                     self._original_chat = None
-                    self._allow_active_background = False
+                    self._tolerate_automation_input = False
 
                     if (
                         original_chat

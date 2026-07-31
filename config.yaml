@@ -5,8 +5,8 @@ application:
 
 wechat:
   listen_chats: []  # e.g. ["张三", "文件传输助手"] — empty = listen to all whitelisted contacts
-  user_idle_seconds: 3  # never drive WeChat while the user is active or WeChat is foreground
-  auto_send_idle_seconds: 3  # requested fast auto-send; user input still aborts UI work
+  user_idle_seconds: 5  # never drive WeChat until the desktop has been idle for 5 seconds
+  auto_send_idle_seconds: 5  # auto-send uses the same user-priority idle window
 
 ollama:
   host: "http://127.0.0.1:11434"

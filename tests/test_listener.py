@@ -62,7 +62,7 @@ def test_listen_cycle_keeps_session_snapshot_and_chat_poll_in_one_automation_ses
     assert events[0][1] == {
         "allow_wechat_foreground": True,
         "allow_missing_foreground": True,
-        "allow_active_background": True,
+        "tolerate_automation_input": True,
     }
 
 
@@ -205,7 +205,31 @@ def test_unread_chat_is_polled_before_baseline_only_chat(tmp_path):
         },
     )
 
+    assert adapter.get_chat_messages.call_count == 1
     assert adapter.get_chat_messages.call_args_list[0].args[0] == "UnreadSecond"
+
+
+def test_only_one_chat_is_switched_per_poll_cycle(tmp_path):
+    init_db(tmp_path / "listener.db")
+    adapter = MagicMock()
+    adapter.get_chat_messages.return_value = []
+    listener = MessageListener(
+        adapter, MagicMock(), MagicMock(), tmp_path / "listener.db"
+    )
+    listener._running = True
+
+    sessions = {
+        "Alice": {
+            "time": "10:00", "content": "", "isnew": False, "new_count": 0,
+        },
+        "Bob": {
+            "time": "10:00", "content": "", "isnew": False, "new_count": 0,
+        },
+    }
+    listener._poll_changed_chats(["Alice", "Bob"], sessions)
+
+    adapter.get_chat_messages.assert_called_once_with("Alice", last_msg_count=30)
+    assert "Bob" not in listener._snapshots
 
 
 def test_initial_unread_session_emits_only_unread_text_messages(tmp_path):
