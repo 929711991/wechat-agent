@@ -51,17 +51,44 @@ def call_ollama(
     }
 
     last_error = None
+    retry_instruction = ""
     for attempt in range(1, max_retries + 2):
         try:
+            request_payload = {
+                **payload,
+                "prompt": prompt + retry_instruction,
+                "options": dict(payload["options"]),
+            }
+            if retry_instruction:
+                request_payload["options"]["temperature"] = min(
+                    config.temperature,
+                    0.1,
+                )
+
             start = time.monotonic()
             with httpx.Client(timeout=config.timeout_seconds) as client:
-                response = client.post(url, json=payload)
+                response = client.post(url, json=request_payload)
                 response.raise_for_status()
                 data = response.json()
             elapsed = time.monotonic() - start
             _logger.debug(
                 "Ollama call completed in %.2fs (attempt %d)", elapsed, attempt
             )
+
+            if data.get("done_reason") == "length":
+                _logger.warning(
+                    "Ollama response was truncated by the generation limit "
+                    "(attempt %d)",
+                    attempt,
+                )
+                last_error = "truncated_response"
+                retry_instruction = (
+                    "\n\n[RETRY CORRECTION]\n"
+                    "The previous output was truncated. Return exactly one complete "
+                    "JSON object. Keep reply under 800 characters, keep code concise, "
+                    "and ensure all JSON strings are properly closed."
+                )
+                continue
 
             raw = data.get("response", "").strip()
             if not raw:
@@ -85,6 +112,12 @@ def call_ollama(
         except (json.JSONDecodeError, ValidationError, ValueError) as exc:
             _logger.warning("Ollama parse error (attempt %d): %s", attempt, exc)
             last_error = "parse_error"
+            retry_instruction = (
+                "\n\n[RETRY CORRECTION]\n"
+                "The previous output was invalid JSON. Return exactly one complete "
+                "JSON object. Keep reply under 800 characters, keep code concise, "
+                "and ensure newlines and quotes inside reply are JSON-escaped."
+            )
         except Exception as exc:
             _logger.warning("Ollama unexpected error (attempt %d): %s", attempt, exc)
             last_error = "unexpected"
