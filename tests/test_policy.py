@@ -201,9 +201,14 @@ class TestReplyOutputValidation:
         assert "empty" in reason
 
     def test_too_long_reply(self):
-        ok, reason = validate_reply_output("a" * 201)
+        ok, reason = validate_reply_output("a" * 1001)
         assert ok is False
         assert "too_long" in reason
+
+    def test_code_example_length_is_allowed(self):
+        ok, reason = validate_reply_output("a" * 600)
+        assert ok is True
+        assert reason == "ok"
 
     def test_bot_self_disclosure(self):
         ok, reason = validate_reply_output("I am an AI assistant")

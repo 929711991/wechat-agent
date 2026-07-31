@@ -325,7 +325,7 @@ def validate_reply_output(content: str) -> tuple[bool, str]:
     if not content or not content.strip():
         return False, "empty"
 
-    if len(content) > 200:
+    if len(content) > 1000:
         return False, "too_long"
 
     # Check for injection in reply

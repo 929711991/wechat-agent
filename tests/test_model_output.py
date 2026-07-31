@@ -89,17 +89,29 @@ class TestModelOutputValidation:
             ModelOutput(**data)
 
     def test_reply_too_long(self):
-        """Reply exceeding 200 chars should fail."""
+        """Reply exceeding 1000 chars should fail."""
         data = {
             "action": "REPLY",
             "riskLevel": "LOW",
             "confidence": 0.9,
             "intent": "test",
-            "reply": "a" * 201,
+            "reply": "a" * 1001,
             "reasonCode": "test",
         }
         with pytest.raises(ValidationError):
             ModelOutput(**data)
+
+    def test_code_example_reply_can_exceed_200_chars(self):
+        data = {
+            "action": "REPLY",
+            "riskLevel": "LOW",
+            "confidence": 0.9,
+            "intent": "code example",
+            "reply": "a" * 600,
+            "reasonCode": "TECH_EXAMPLE",
+        }
+
+        assert len(ModelOutput(**data).reply) == 600
 
     def test_ignore_action(self):
         """IGNORE action should have empty reply."""

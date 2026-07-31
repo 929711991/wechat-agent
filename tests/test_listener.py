@@ -62,6 +62,7 @@ def test_listen_cycle_keeps_session_snapshot_and_chat_poll_in_one_automation_ses
     assert events[0][1] == {
         "allow_wechat_foreground": True,
         "allow_missing_foreground": True,
+        "allow_active_background": True,
     }
 
 
@@ -320,6 +321,36 @@ def test_rebased_view_recovers_session_marked_unread_message(tmp_path):
     listener._process_message = MagicMock()
 
     listener._poll_chat("Alice", unread_count=1)
+
+    listener._process_message.assert_called_once_with(
+        "Alice", new_received, listener._make_key(new_received, "Alice")
+    )
+
+
+def test_rebased_view_recovers_changed_session_preview_after_unread_was_cleared(
+    tmp_path,
+):
+    db_path = tmp_path / "listener.db"
+    init_db(db_path)
+    adapter = MagicMock()
+    new_received = {
+        "sender": "Alice",
+        "content": "new message",
+        "type": "text",
+        "attr": "",
+        "direction": "received",
+    }
+    adapter.get_chat_messages.return_value = [new_received]
+    listener = MessageListener(adapter, MagicMock(), MagicMock(), db_path)
+    listener._snapshots["Alice"] = ["missing-anchor"]
+    listener._seen_counts["Alice"] = Counter(["missing-anchor"])
+    listener._process_message = MagicMock()
+
+    listener._poll_chat(
+        "Alice",
+        unread_count=0,
+        session_content="new message",
+    )
 
     listener._process_message.assert_called_once_with(
         "Alice", new_received, listener._make_key(new_received, "Alice")

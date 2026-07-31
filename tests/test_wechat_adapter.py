@@ -41,3 +41,13 @@ def test_stage_draft_never_overwrites_human_text():
 
     wx.ChatBox.send_text.assert_not_called()
     wx.SendMsg.assert_not_called()
+
+
+def test_send_message_returns_wxauto_confirmation():
+    adapter, wx = make_draft_adapter()
+    result = MagicMock()
+    result.is_success = True
+    wx.SendMsg.return_value = result
+
+    assert adapter.send_message("Alice", "reply") is True
+    wx.SendMsg.assert_called_once_with("reply")

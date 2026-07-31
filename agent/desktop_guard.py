@@ -58,11 +58,20 @@ def can_automate(
     min_idle_seconds: float,
     allow_wechat_foreground: bool = False,
     allow_missing_foreground: bool = False,
+    allow_active_background: bool = False,
 ) -> bool:
     state = capture_desktop_state()
+    background_activity_allowed = (
+        allow_active_background
+        and bool(state.foreground_hwnd)
+        and not is_wechat_foreground(state)
+    )
     return (
         (bool(state.foreground_hwnd) or allow_missing_foreground)
-        and state.idle_seconds >= min_idle_seconds
+        and (
+            state.idle_seconds >= min_idle_seconds
+            or background_activity_allowed
+        )
         and (allow_wechat_foreground or not is_wechat_foreground(state))
     )
 

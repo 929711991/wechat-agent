@@ -118,7 +118,7 @@ class ModelOutput(BaseModel):
     riskLevel: RiskLevel = Field(alias="riskLevel")
     confidence: float = Field(ge=0.0, le=1.0)
     intent: str = Field(max_length=500)
-    reply: str = Field(max_length=200)
+    reply: str = Field(max_length=1000)
     reasonCode: str = Field(max_length=100, alias="reasonCode")
 
     @field_validator("action", mode="before")

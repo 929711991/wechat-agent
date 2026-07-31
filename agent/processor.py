@@ -165,8 +165,11 @@ class MergeBuffer:
             conn = get_conn(get_config().storage.db_path)
             task_id = self._save_task(conn, task)
             logger.info(
-                "Merged %d messages from %s into task %d",
-                len(messages), chat_name, task_id,
+                "消息合并 | 任务=%d | 联系人=%s | 消息数=%d | 内容=%s",
+                task_id,
+                chat_name,
+                len(messages),
+                merged.replace("\r", "\\r").replace("\n", "\\n"),
             )
         except Exception as exc:
             logger.error("Failed to save merged task: %s", exc)
@@ -273,38 +276,61 @@ class MessageProcessor:
         if msg.direction == Direction.SENT:
             conn = get_conn(self.db_path)
             recent_auto = conn.execute(
-                """SELECT 1 FROM reply_task
-                   WHERE chat_name = ? AND status = ? AND reply_text = ?
-                     AND sent_at >= ?
+                """SELECT id, status FROM reply_task
+                   WHERE chat_name = ?
+                     AND status IN (?, ?, ?, ?)
+                     AND reply_text = ?
+                     AND updated_at >= ?
+                   ORDER BY updated_at DESC
                    LIMIT 1""",
                 (
                     msg.chat_name,
+                    TaskStatus.SENDING.value,
+                    TaskStatus.VERIFYING.value,
+                    TaskStatus.SEND_UNCERTAIN.value,
                     TaskStatus.SENT.value,
                     msg.content,
                     (datetime.utcnow() - timedelta(minutes=2)).isoformat(),
                 ),
             ).fetchone()
-            if recent_auto is None:
-                record_human_reply(conn, msg.chat_name)
-                conn.execute(
-                    """UPDATE reply_task
-                       SET status = ?, reason_code = ?, updated_at = ?
-                       WHERE chat_name = ? AND status IN (?, ?, ?, ?)""",
-                    (
-                        TaskStatus.CANCELLED_BY_USER.value,
-                        "human_reply",
-                        datetime.utcnow().isoformat(),
+            if recent_auto is not None:
+                if recent_auto["status"] != TaskStatus.SENT.value:
+                    task_id = int(recent_auto["id"])
+                    update_task_status(
+                        conn,
+                        task_id,
+                        TaskStatus.SENT,
+                        sent_at=msg.received_at,
+                    )
+                    record_auto_reply(conn, msg.chat_name)
+                    logger.info(
+                        "监听确认回复发送成功 | 任务=%d | 联系人=%s | 回复=%s",
+                        task_id,
                         msg.chat_name,
-                        TaskStatus.PENDING.value,
-                        TaskStatus.ANALYZING.value,
-                        TaskStatus.DRAFT.value,
-                        TaskStatus.WAITING_SEND.value,
-                    ),
-                )
-                logger.info(
-                    "Manual reply detected for %s; unsent tasks cancelled",
+                        msg.content.replace("\r", "\\r").replace("\n", "\\n"),
+                    )
+                return
+
+            record_human_reply(conn, msg.chat_name)
+            conn.execute(
+                """UPDATE reply_task
+                   SET status = ?, reason_code = ?, updated_at = ?
+                   WHERE chat_name = ? AND status IN (?, ?, ?, ?)""",
+                (
+                    TaskStatus.CANCELLED_BY_USER.value,
+                    "human_reply",
+                    datetime.utcnow().isoformat(),
                     msg.chat_name,
-                )
+                    TaskStatus.PENDING.value,
+                    TaskStatus.ANALYZING.value,
+                    TaskStatus.DRAFT.value,
+                    TaskStatus.WAITING_SEND.value,
+                ),
+            )
+            logger.info(
+                "Manual reply detected for %s; unsent tasks cancelled",
+                msg.chat_name,
+            )
             return
 
         # Skip non-text
@@ -412,7 +438,14 @@ class TaskAnalyzer:
         # Check for sensitive content
         is_sensitive, rule = check_sensitive(task.merged_content)
         if is_sensitive:
-            logger.info("Task %d: sensitive content (%s), marking MANUAL", task.id, rule)
+            logger.warning(
+                "回复决策 | 任务=%d | 联系人=%s | 状态=MANUAL | 动作=MANUAL | "
+                "风险=HIGH | 原因=sensitive:%s | 说明=检测到敏感内容，"
+                "已转人工处理，不会自动回复 | 回复=(无)",
+                task.id,
+                task.chat_name,
+                rule,
+            )
             update_task_status(
                 conn, task.id, TaskStatus.MANUAL,
                 action=Action.MANUAL.value, risk_level="HIGH",
@@ -438,7 +471,13 @@ class TaskAnalyzer:
         # Call Ollama
         result = call_ollama(prompt)
         if result is None:
-            logger.warning("Task %d: Ollama failed, marking MANUAL", task.id)
+            logger.warning(
+                "回复决策 | 任务=%d | 联系人=%s | 状态=MANUAL | 动作=MANUAL | "
+                "原因=ollama_failed | 说明=模型请求失败或输出解析失败，"
+                "已转人工处理，不会自动回复 | 回复=(无)",
+                task.id,
+                task.chat_name,
+            )
             update_task_status(conn, task.id, TaskStatus.MANUAL, reason_code="ollama_failed")
             return True
 
@@ -486,6 +525,20 @@ class TaskAnalyzer:
                 next_status = TaskStatus.WAITING_SEND
             else:
                 next_status = TaskStatus.MANUAL
+
+        logger.info(
+            "回复决策 | 任务=%d | 联系人=%s | 状态=%s | 动作=%s | 风险=%s | "
+            "置信度=%.2f | 意图=%s | 原因=%s | 回复=%s",
+            task.id,
+            task.chat_name,
+            next_status.value,
+            result.action.value,
+            result.riskLevel.value,
+            result.confidence,
+            result.intent,
+            result.reasonCode,
+            result.reply.replace("\r", "\\r").replace("\n", "\\n") or "(无)",
+        )
 
         now = datetime.utcnow()
         update_task_status(

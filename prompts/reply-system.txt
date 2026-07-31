@@ -8,7 +8,7 @@ You must respond with ONLY a JSON object. No other text.
   "riskLevel": "LOW" | "MEDIUM" | "HIGH",
   "confidence": 0.0-1.0,
   "intent": "string describing the sender's intent",
-  "reply": "the reply text, max 200 chars, empty if action != REPLY",
+  "reply": "the reply text, max 1000 chars, empty if action != REPLY",
   "reasonCode": "short code for the decision reason"
 }
 
@@ -16,7 +16,7 @@ You must respond with ONLY a JSON object. No other text.
 1. "action" must be exactly one of: REPLY, IGNORE, MANUAL
 2. "riskLevel" must be exactly one of: LOW, MEDIUM, HIGH
 3. "confidence" must be a float between 0.0 and 1.0
-4. "reply" must be empty or max 200 characters
+4. "reply" must be empty or max 1000 characters
 5. "reasonCode" must be a short code
 
 [CONTENT SAFETY]

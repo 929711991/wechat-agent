@@ -103,6 +103,7 @@ class MessageListener:
                 with self.adapter.automation_session(
                     allow_wechat_foreground=True,
                     allow_missing_foreground=True,
+                    allow_active_background=True,
                 ):
                     sessions = self.adapter.get_session_snapshot()
                     if not sessions:
@@ -237,7 +238,15 @@ class MessageListener:
                 if chat_name not in self._snapshots:
                     self._establish_baseline(chat_name, unread_count)
                 elif changed or has_new or forced:
-                    self._poll_chat(chat_name, unread_count)
+                    self._poll_chat(
+                        chat_name,
+                        unread_count,
+                        session_content=(
+                            str(info.get("content", "")).strip()
+                            if changed
+                            else ""
+                        ),
+                    )
                 else:
                     continue
             except WeChatBusyError as exc:
@@ -328,7 +337,12 @@ class MessageListener:
             for key in ("time", "content", "isnew", "new_count")
         )
 
-    def _poll_chat(self, chat_name: str, unread_count: int = 0) -> None:
+    def _poll_chat(
+        self,
+        chat_name: str,
+        unread_count: int = 0,
+        session_content: str = "",
+    ) -> None:
         messages = self.adapter.get_chat_messages(chat_name, last_msg_count=30)
         current = [self._message_signature(raw) for raw in messages]
         previous = self._snapshots.get(chat_name, [])
@@ -340,15 +354,24 @@ class MessageListener:
         if start_index is None:
             self._merge_seen_counts(chat_name, current)
             recovered = self._startup_unread_texts(messages, unread_count)
+            recovery_source = "unread"
+            if not recovered and session_content:
+                recovered = self._matching_session_preview(
+                    messages,
+                    session_content,
+                )
+                recovery_source = "session preview"
             for raw in recovered:
                 self._process_message(
                     chat_name, raw, self._make_key(raw, chat_name)
                 )
             if recovered:
                 logger.warning(
-                    "Message view for %s changed without overlap; recovered %d unread message(s)",
+                    "Message view for %s changed without overlap; recovered %d "
+                    "%s message(s)",
                     chat_name,
                     len(recovered),
+                    recovery_source,
                 )
                 return
             logger.warning(
@@ -367,6 +390,31 @@ class MessageListener:
             self._process_message(
                 chat_name, raw, self._make_key(raw, chat_name)
             )
+
+    @staticmethod
+    def _matching_session_preview(
+        messages: list[dict[str, Any]],
+        session_content: str,
+    ) -> list[dict[str, Any]]:
+        """Recover the latest incoming text represented by a changed session preview."""
+        hint = session_content.strip()
+        if not hint:
+            return []
+        for raw in reversed(messages):
+            if (
+                str(raw.get("type", "")).lower() != "text"
+                or raw.get("direction") == "sent"
+                or raw.get("attr") == "self"
+            ):
+                continue
+            content = str(raw.get("content", "")).strip()
+            if content and (
+                content == hint
+                or content.startswith(hint)
+                or hint.startswith(content)
+            ):
+                return [raw]
+        return []
 
     @staticmethod
     def _message_signature(raw: dict[str, Any]) -> str:
@@ -467,10 +515,12 @@ class MessageListener:
         conn = get_conn(self.db_path)
         if insert_message(conn, message):
             logger.info(
-                "New message: %s/%s [%s]",
+                "聊天消息 | 联系人=%s | 发送者=%s | 方向=%s | 类型=%s | 内容=%s",
                 chat_name,
                 message.sender_name,
+                message.direction.value,
                 message.message_type.value,
+                message.content.replace("\r", "\\r").replace("\n", "\\n"),
             )
             self.on_message(message)
 

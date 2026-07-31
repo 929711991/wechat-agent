@@ -304,13 +304,23 @@ class MessageSender:
                         return
 
                 # 12. Send message
+                logger.info(
+                    "准备发送回复 | 任务=%d | 联系人=%s | 回复=%s",
+                    task_id,
+                    task.chat_name,
+                    task.reply_text.replace("\r", "\\r").replace("\n", "\\n"),
+                )
                 update_task_status(conn, task_id, TaskStatus.SENDING)
-                self.adapter.send_message(task.chat_name, task.reply_text)
+                adapter_confirmed = self.adapter.send_message(
+                    task.chat_name,
+                    task.reply_text,
+                )
 
                 # 13. Verify send
                 update_task_status(conn, task_id, TaskStatus.VERIFYING)
-                time.sleep(0.5)
-                verified = self._verify_send(task)
+                verified = adapter_confirmed is True
+                if not verified:
+                    verified = self._verify_send(task)
         except WeChatBusyError:
             logger.debug("Task %d: user became active, delaying auto-send", task_id)
             update_task_status(conn, task_id, TaskStatus.WAITING_SEND)
@@ -328,10 +338,20 @@ class MessageSender:
             update_task_status(conn, task_id, TaskStatus.SENT, sent_at=datetime.utcnow())
             self.rate_limiter.record_send(task.chat_name, is_group)
             record_auto_reply(conn, task.chat_name)
-            logger.info("Task %d: SENT to %s", task_id, task.chat_name)
+            logger.info(
+                "回复发送成功 | 任务=%d | 联系人=%s | 回复=%s",
+                task_id,
+                task.chat_name,
+                task.reply_text.replace("\r", "\\r").replace("\n", "\\n"),
+            )
         else:
             update_task_status(conn, task_id, TaskStatus.SEND_UNCERTAIN)
-            logger.warning("Task %d: send unverified", task_id)
+            logger.warning(
+                "回复已提交但验证失败 | 任务=%d | 联系人=%s | 回复=%s",
+                task_id,
+                task.chat_name,
+                task.reply_text.replace("\r", "\\r").replace("\n", "\\n"),
+            )
 
     def _stage_draft(self, conn: Any, task: ReplyTask) -> None:
         if not self.adapter.can_automate():
@@ -362,18 +382,43 @@ class MessageSender:
             TaskStatus.DRAFT,
             reason_code=f"draft_staged:{task.reason_code}",
         )
-        logger.info("Task %d: draft staged in %s input box", task.id, task.chat_name)
+        logger.info(
+            "回复已写入草稿 | 任务=%d | 联系人=%s | 回复=%s",
+            task.id,
+            task.chat_name,
+            task.reply_text.replace("\r", "\\r").replace("\n", "\\n"),
+        )
 
-    def _verify_send(self, task: ReplyTask) -> bool:
-        """Verify that the message was actually sent."""
-        try:
-            recent = self.adapter.get_self_sent_messages(task.chat_name, count=3)
-            for msg in recent:
-                content = msg.get("content", "")
-                if task.reply_text.strip() in content or content.strip() in task.reply_text.strip():
-                    return True
-        except Exception as exc:
-            logger.debug("Verification error: %s", exc)
+    def _verify_send(
+        self,
+        task: ReplyTask,
+        attempts: int = 10,
+        interval_seconds: float = 0.5,
+    ) -> bool:
+        """Poll briefly until WeChat renders the submitted message."""
+        expected = task.reply_text.strip()
+        if not expected:
+            return False
+
+        for attempt in range(attempts):
+            if attempt:
+                time.sleep(interval_seconds)
+            try:
+                recent = self.adapter.get_self_sent_messages(
+                    task.chat_name,
+                    count=5,
+                )
+                for msg in recent:
+                    content = str(msg.get("content", "")).strip()
+                    if content and content == expected:
+                        return True
+            except Exception as exc:
+                logger.debug(
+                    "Verification attempt %d/%d failed: %s",
+                    attempt + 1,
+                    attempts,
+                    exc,
+                )
         return False
 
     def _is_group_chat(self, chat_name: str) -> bool:

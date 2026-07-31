@@ -67,6 +67,7 @@ class WeChatAdapter:
         self._interaction_depth = 0
         self._desktop_state: DesktopState | None = None
         self._original_chat: str | None = None
+        self._allow_active_background = False
 
     def initialize(self) -> None:
         try:
@@ -125,6 +126,7 @@ class WeChatAdapter:
         min_idle_seconds: float | None = None,
         allow_wechat_foreground: bool = False,
         allow_missing_foreground: bool = False,
+        allow_active_background: bool = False,
     ) -> bool:
         threshold = (
             min_idle_seconds
@@ -135,6 +137,7 @@ class WeChatAdapter:
             threshold,
             allow_wechat_foreground,
             allow_missing_foreground,
+            allow_active_background,
         )
 
     def interaction_is_safe(self) -> bool:
@@ -142,6 +145,11 @@ class WeChatAdapter:
             if self._interaction_depth == 0 or self._desktop_state is None:
                 return self.can_automate()
             current = capture_desktop_state()
+            if self._allow_active_background:
+                return bool(current.foreground_hwnd) and (
+                    current.foreground_hwnd == self._desktop_state.foreground_hwnd
+                    or not is_wechat_foreground(current)
+                )
             if current.last_input_tick != self._desktop_state.last_input_tick:
                 return False
             return (
@@ -155,6 +163,7 @@ class WeChatAdapter:
         min_idle_seconds: float | None = None,
         allow_wechat_foreground: bool = False,
         allow_missing_foreground: bool = False,
+        allow_active_background: bool = False,
     ) -> Iterator[None]:
         """Serialize UI work and restore the user's chat/window afterwards."""
         with self._lock:
@@ -165,12 +174,14 @@ class WeChatAdapter:
                     min_idle_seconds,
                     allow_wechat_foreground=allow_wechat_foreground,
                     allow_missing_foreground=allow_missing_foreground,
+                    allow_active_background=allow_active_background,
                 ):
                     raise WeChatBusyError(
                         "Desktop is active, WeChat is foreground, or foreground is unavailable"
                     )
                 self._desktop_state = capture_desktop_state()
                 self._original_chat = self._chat_name()
+                self._allow_active_background = allow_active_background
             self._interaction_depth += 1
 
             try:
@@ -182,6 +193,7 @@ class WeChatAdapter:
                     original_chat = self._original_chat
                     self._desktop_state = None
                     self._original_chat = None
+                    self._allow_active_background = False
 
                     if (
                         original_chat
@@ -227,7 +239,8 @@ class WeChatAdapter:
     def get_chat_tail(self, chat_name: str, count: int = 5) -> list[dict[str, Any]]:
         return self.get_chat_messages(chat_name, last_msg_count=count)
 
-    def send_message(self, chat_name: str, content: str) -> None:
+    def send_message(self, chat_name: str, content: str) -> bool | None:
+        """Send a message and return wxauto's confirmation when available."""
         with self.automation_session():
             if not self.interaction_is_safe():
                 raise WeChatBusyError("User input detected before send")
@@ -237,9 +250,13 @@ class WeChatAdapter:
                 result = self._wx.SendMsg(content)
             except Exception as exc:
                 raise WeChatSendError(f"Failed to send message: {exc}") from exc
-            if hasattr(result, "is_success") and not result.is_success:
-                raise WeChatSendError(f"wxauto4 rejected the message: {result}")
+            confirmed: bool | None = None
+            if hasattr(result, "is_success"):
+                confirmed = bool(result.is_success)
+                if not confirmed:
+                    raise WeChatSendError(f"wxauto4 rejected the message: {result}")
             self._current_chat = chat_name
+            return confirmed
 
     def stage_draft(self, chat_name: str, content: str) -> None:
         """Put text in the target input box without clicking Send."""

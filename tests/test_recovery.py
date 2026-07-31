@@ -172,6 +172,35 @@ def test_manual_reply_cancels_unsent_task(tmp_db):
     assert task.reason_code == "human_reply"
 
 
+def test_observed_auto_reply_confirms_uncertain_send(tmp_db):
+    conn = get_conn(tmp_db)
+    task_id = create_reply_task(conn, ReplyTask(
+        message_keys=["incoming"],
+        chat_name="Alice",
+        contact_mode="auto",
+        merged_content="hello",
+        action=Action.REPLY,
+        reply_text="automatic reply",
+        status=TaskStatus.SEND_UNCERTAIN,
+    ))
+    processor = MessageProcessor(tmp_db)
+
+    processor._process_single(Message(
+        message_key="observed-auto-reply",
+        boot_id="boot",
+        chat_name="Alice",
+        sender_name="self",
+        message_type=MessageType.TEXT,
+        content="automatic reply",
+        direction=Direction.SENT,
+    ))
+
+    task = get_task_by_id(conn, task_id)
+    assert task is not None
+    assert task.status == TaskStatus.SENT
+    assert task.sent_at is not None
+
+
 class TestStartupRecovery:
     def _create_task(self, conn, status: TaskStatus) -> int:
         from agent.database import create_reply_task
